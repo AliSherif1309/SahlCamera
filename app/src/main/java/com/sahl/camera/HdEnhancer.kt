@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.location.Location
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -132,7 +133,11 @@ object HdEnhancer {
         jpegBytes: ByteArray,
         rotationDegrees: Int,
         mirrorHorizontal: Boolean,
-        folder: SaveFolder
+        folder: SaveFolder,
+        location: Location? = null,
+        stripMetadata: Boolean = false,
+        cropToSquare: Boolean = false,
+        applyEnhancement: Boolean = true
     ): Uri? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, bounds)
@@ -155,20 +160,49 @@ object HdEnhancer {
             decoded
         }
 
-        val w = oriented.width
-        val h = oriented.height
-        val pixels = IntArray(w * h)
-        oriented.getPixels(pixels, 0, w, 0, 0, w, h)
-        oriented.recycle()
+        val squared = if (cropToSquare && oriented.width != oriented.height) {
+            val side = minOf(oriented.width, oriented.height)
+            val left = (oriented.width - side) / 2
+            val top = (oriented.height - side) / 2
+            Bitmap.createBitmap(oriented, left, top, side, side).also {
+                if (it !== oriented) oriented.recycle()
+            }
+        } else {
+            oriented
+        }
 
-        val enhanced = enhancePixels(pixels, w, h)
-        val outBmp = Bitmap.createBitmap(enhanced, w, h, Bitmap.Config.ARGB_8888)
-        return saveBitmapToMediaStore(context, outBmp, folder).also {
+        val outBmp = if (applyEnhancement) {
+            val w = squared.width
+            val h = squared.height
+            val pixels = IntArray(w * h)
+            squared.getPixels(pixels, 0, w, 0, 0, w, h)
+            squared.recycle()
+            val enhanced = enhancePixels(pixels, w, h)
+            Bitmap.createBitmap(enhanced, w, h, Bitmap.Config.ARGB_8888)
+        } else {
+            squared
+        }
+
+        return saveBitmapToMediaStore(
+            context,
+            outBmp,
+            folder,
+            sourceJpegBytes = jpegBytes,
+            location = location,
+            stripMetadata = stripMetadata
+        ).also {
             outBmp.recycle()
         }
     }
 
-    private fun saveBitmapToMediaStore(context: Context, bmp: Bitmap, folder: SaveFolder): Uri? {
+    private fun saveBitmapToMediaStore(
+        context: Context,
+        bmp: Bitmap,
+        folder: SaveFolder,
+        sourceJpegBytes: ByteArray? = null,
+        location: Location? = null,
+        stripMetadata: Boolean = false
+    ): Uri? {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, MediaSaver.buildPhotoFilename())
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
@@ -182,6 +216,9 @@ object HdEnhancer {
         return try {
             cr.openOutputStream(uri)?.use { os ->
                 bmp.compress(Bitmap.CompressFormat.JPEG, 95, os)
+            }
+            if (sourceJpegBytes != null) {
+                ExifHelper.copyExifToUri(context, sourceJpegBytes, uri, location, stripMetadata)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }

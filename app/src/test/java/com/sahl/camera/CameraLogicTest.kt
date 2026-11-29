@@ -80,4 +80,55 @@ class CameraLogicTest {
         assertEquals(41, summary.length)
         assertTrue(summary.endsWith("…"))
     }
+
+    @Test
+    fun aspectRatioAndProMathWork() {
+        assertEquals(PhotoAspectRatio.RATIO_4_3, PhotoAspectRatio.fromId(0))
+        assertEquals(PhotoAspectRatio.RATIO_16_9, PhotoAspectRatio.fromId(1))
+        assertEquals(PhotoAspectRatio.RATIO_1_1, PhotoAspectRatio.fromId(2))
+        assertEquals(PhotoAspectRatio.FULL, PhotoAspectRatio.fromId(3))
+        assertEquals(PhotoAspectRatio.RATIO_4_3, PhotoAspectRatio.fromId(99))
+
+        val warm = ProMath.kelvinToRgbMultipliers(2800)
+        val cool = ProMath.kelvinToRgbMultipliers(8000)
+        assertTrue(warm[2] > warm[0]) // blue gain boosted for warm light
+        assertTrue(cool[0] > cool[2]) // red gain boosted for cool light
+
+        assertEquals("1/100s", ProMath.formatShutterNs(10_000_000L))
+        assertEquals("0.5s", ProMath.formatShutterNs(500_000_000L))
+
+        val flat = IntArray(25) { 0xFF808080.toInt() }
+        val sharp = IntArray(25) { i -> if (i % 2 == 0) 0xFFFFFFFF.toInt() else 0xFF000000.toInt() }
+        assertEquals(0f, ProMath.computeSharpness(flat, 5, 5), 0.01f)
+        assertTrue(ProMath.computeSharpness(sharp, 5, 5) > 1000f)
+    }
+
+    @Test
+    fun qrDecoderParsesVCardMeCardAndWifiFlags() {
+        val vcard = """
+            BEGIN:VCARD
+            VERSION:3.0
+            FN:Ali Sherif
+            TEL:+97455551234
+            EMAIL:ali@sahl.app
+            ORG:Sahl Apps
+            END:VCARD
+        """.trimIndent()
+        val parsedV = QrDecoder.parse(vcard)
+        assertEquals(QrDecoder.Companion.QrType.CONTACT, parsedV.type)
+        assertEquals("Ali Sherif", parsedV.contact?.name)
+        assertEquals("+97455551234", parsedV.contact?.phone)
+        assertEquals("ali@sahl.app", parsedV.contact?.email)
+        assertEquals("Sahl Apps", parsedV.contact?.org)
+
+        val mecard = "MECARD:N:Noor,Sara;TEL:123456;EMAIL:sara@sahl.app;;"
+        val parsedM = QrDecoder.parse(mecard)
+        assertEquals(QrDecoder.Companion.QrType.CONTACT, parsedM.type)
+        assertEquals("Noor Sara", parsedM.contact?.name)
+        assertEquals("123456", parsedM.contact?.phone)
+
+        val wifi = QrDecoder.parse("WIFI:S:Office;T:WPA3;P:pass123;H:true;;")
+        assertEquals("WPA3", wifi.wifiSecurity)
+        assertTrue(wifi.wifiHidden)
+    }
 }

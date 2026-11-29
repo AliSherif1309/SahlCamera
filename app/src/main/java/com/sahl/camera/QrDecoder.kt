@@ -10,8 +10,12 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 
 class QrDecoder(
-    private val onQrDetected: (String) -> Unit
+    private val onQrDetected: (String) -> Unit,
+    private val onFrameMetrics: ((meanLuma: Float, histogram: IntArray?) -> Unit)? = null
 ) : ImageAnalysis.Analyzer {
+
+    @Volatile
+    var computeHistogram: Boolean = false
 
     private val reader = MultiFormatReader().apply {
         setHints(
@@ -51,6 +55,30 @@ class QrDecoder(
             val remaining = buf.remaining().coerceAtMost(needed)
             buf.get(yBuffer, 0, remaining)
 
+            if (onFrameMetrics != null && remaining > 0) {
+                val wantHist = computeHistogram
+                val hist = if (wantHist) IntArray(64) else null
+                var sum = 0L
+                var count = 0
+                val stepY = (h / 48).coerceAtLeast(1)
+                val stepX = (w / 64).coerceAtLeast(1)
+                var py = 0
+                while (py < h) {
+                    val rowOff = py * rowStride
+                    var px = 0
+                    while (px < w && rowOff + px < remaining) {
+                        val yVal = yBuffer[rowOff + px].toInt() and 0xFF
+                        sum += yVal
+                        count++
+                        if (hist != null) hist[(yVal ushr 2).coerceIn(0, 63)]++
+                        px += stepX
+                    }
+                    py += stepY
+                }
+                val mean = if (count > 0) sum.toFloat() / count else 128f
+                onFrameMetrics.invoke(mean, hist)
+            }
+
             val source = PlanarYUVLuminanceSource(
                 yBuffer, rowStride, h, 0, 0, w, h, false
             )
@@ -69,14 +97,26 @@ class QrDecoder(
     }
 
     companion object {
-        enum class QrType { URL, WIFI, TEL, MAILTO, SMS, GEO, TEXT }
+        enum class QrType { URL, WIFI, TEL, MAILTO, SMS, GEO, CONTACT, TEXT }
+
+        data class QrContact(
+            val name: String? = null,
+            val phone: String? = null,
+            val email: String? = null,
+            val org: String? = null,
+            val address: String? = null,
+            val note: String? = null
+        )
 
         data class QrParsed(
             val type: QrType,
             val raw: String,
             val summary: String,
             val wifiSsid: String? = null,
-            val wifiPassword: String? = null
+            val wifiPassword: String? = null,
+            val wifiSecurity: String? = null,
+            val wifiHidden: Boolean = false,
+            val contact: QrContact? = null
         )
 
         fun isUrl(raw: String): Boolean {
@@ -97,8 +137,29 @@ class QrDecoder(
                 lower.startsWith("wifi:") -> {
                     val ssid = Regex("S:([^;]+)").find(trimmed)?.groupValues?.getOrNull(1)
                     val pass = Regex("P:([^;]+)").find(trimmed)?.groupValues?.getOrNull(1)
+                    val sec = Regex("T:([^;]+)").find(trimmed)?.groupValues?.getOrNull(1)
+                    val hidden = Regex("H:([^;]+)").find(trimmed)?.groupValues?.getOrNull(1)
+                        ?.equals("true", ignoreCase = true) == true
                     val summary = if (!ssid.isNullOrBlank()) "Wi-Fi: $ssid" else "Wi-Fi"
-                    QrParsed(QrType.WIFI, trimmed, summary, wifiSsid = ssid, wifiPassword = pass)
+                    QrParsed(
+                        QrType.WIFI,
+                        trimmed,
+                        summary,
+                        wifiSsid = ssid,
+                        wifiPassword = pass,
+                        wifiSecurity = sec,
+                        wifiHidden = hidden
+                    )
+                }
+                lower.startsWith("begin:vcard") -> {
+                    val contact = parseVCard(trimmed)
+                    val label = contact.name ?: contact.phone ?: contact.email ?: "Contact"
+                    QrParsed(QrType.CONTACT, trimmed, "Contact: $label", contact = contact)
+                }
+                lower.startsWith("mecard:") -> {
+                    val contact = parseMeCard(trimmed)
+                    val label = contact.name ?: contact.phone ?: contact.email ?: "Contact"
+                    QrParsed(QrType.CONTACT, trimmed, "Contact: $label", contact = contact)
                 }
                 lower.startsWith("tel:") -> {
                     QrParsed(QrType.TEL, trimmed, trimmed.removePrefix("tel:").removePrefix("TEL:"))
@@ -117,6 +178,63 @@ class QrDecoder(
                     QrParsed(QrType.TEXT, trimmed, short)
                 }
             }
+        }
+
+        private fun parseVCard(raw: String): QrContact {
+            var fn: String? = null
+            var n: String? = null
+            var tel: String? = null
+            var email: String? = null
+            var org: String? = null
+            var adr: String? = null
+            var note: String? = null
+            val lines = raw.replace("\r\n", "\n").replace("\r", "\n").split('\n')
+            for (line in lines) {
+                val colonIdx = line.indexOf(':')
+                if (colonIdx <= 0) continue
+                val key = line.substring(0, colonIdx).uppercase().substringBefore(';')
+                val value = line.substring(colonIdx + 1).trim()
+                if (value.isEmpty()) continue
+                when (key) {
+                    "FN" -> if (fn == null) fn = value
+                    "N" -> if (n == null) {
+                        val parts = value.split(';').map { it.trim() }.filter { it.isNotEmpty() }
+                        n = if (parts.size >= 2) "${parts[1]} ${parts[0]}" else parts.firstOrNull()
+                    }
+                    "TEL" -> if (tel == null) tel = value
+                    "EMAIL" -> if (email == null) email = value
+                    "ORG" -> if (org == null) org = value.replace(';', ' ').trim()
+                    "ADR" -> if (adr == null) adr = value.split(';').filter { it.isNotBlank() }.joinToString(", ")
+                    "NOTE" -> if (note == null) note = value
+                }
+            }
+            return QrContact(name = fn ?: n, phone = tel, email = email, org = org, address = adr, note = note)
+        }
+
+        private fun parseMeCard(raw: String): QrContact {
+            val body = raw.substringAfter(':', "")
+            var name: String? = null
+            var tel: String? = null
+            var email: String? = null
+            var org: String? = null
+            var adr: String? = null
+            var note: String? = null
+            for (part in body.split(';')) {
+                val idx = part.indexOf(':')
+                if (idx <= 0) continue
+                val key = part.substring(0, idx).uppercase()
+                val value = part.substring(idx + 1).trim()
+                if (value.isEmpty()) continue
+                when (key) {
+                    "N" -> if (name == null) name = value.replace(',', ' ').trim()
+                    "TEL" -> if (tel == null) tel = value
+                    "EMAIL" -> if (email == null) email = value
+                    "ORG" -> if (org == null) org = value
+                    "ADR" -> if (adr == null) adr = value
+                    "NOTE" -> if (note == null) note = value
+                }
+            }
+            return QrContact(name = name, phone = tel, email = email, org = org, address = adr, note = note)
         }
     }
 }

@@ -39,6 +39,11 @@ class SettingsActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bg)
             fitsSystemWindows = true
+            setOnApplyWindowInsetsListener { v, insets ->
+                val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars())
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                insets
+            }
         }
 
         // Top bar
@@ -182,6 +187,14 @@ class SettingsActivity : Activity() {
                     tvVal.text = items[which]
                 }.show()
         })
+        cardCapture.addView(divider())
+        cardCapture.addView(switchRow(getString(R.string.setting_video_stab), prefs.videoStabilization) {
+            prefs.videoStabilization = it
+        })
+        cardCapture.addView(divider())
+        cardCapture.addView(switchRow(getString(R.string.setting_video_fps60), prefs.videoFps60) {
+            prefs.videoFps60 = it
+        })
         content.addView(cardCapture)
 
         // Card 2: Behavior & Privacy
@@ -199,6 +212,10 @@ class SettingsActivity : Activity() {
                 requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 201)
             }
             prefs.saveLocation = checked
+        })
+        cardBehavior.addView(divider())
+        cardBehavior.addView(switchRow(getString(R.string.setting_strip_metadata), prefs.stripMetadata) {
+            prefs.stripMetadata = it
         })
         cardBehavior.addView(divider())
         cardBehavior.addView(choiceRow(
