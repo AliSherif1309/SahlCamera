@@ -52,4 +52,23 @@
     <string name="qr_wifi_settings">فتح إعدادات Wi-Fi</string>
     <string name="qr_copy_password">نسخ كلمة مرور Wi-Fi</string>
     <string name="qr_search_web">بحث في الويب</string>
+    <string name="qr_add_contact">إضافة إلى جهات اتصال سهل</string>
+    <string name="qr_wifi_connect">الاتصال بشبكة Wi-Fi</string>
+    <string name="qr_history">عمليات المسح الأخيرة</string>
+    <string name="qr_history_empty">لا توجد عمليات مسح حديثة</string>
+    <string name="qr_history_clear">مسح السجل</string>
+    <string name="setting_video_stab">تثبيت الفيديو</string>
+    <string name="setting_video_fps60">فيديو 60 إطار/ث (إن أمكن)</string>
+    <string name="setting_strip_metadata">التقاط نظيف (إزالة EXIF/GPS)</string>
+    <string name="clean_exif_on">بدون بيانات EXIF</string>
+    <string name="burst_count">تتابع · %1$d</string>
+    <string name="burst_review_title">مراجعة اللقطات المتتابعة</string>
+    <string name="burst_keep_best">حفظ الأفضل</string>
+    <string name="burst_keep_all">حفظ الكل</string>
+    <string name="burst_discard">تجاهل</string>
+    <string name="burst_best_badge">الأفضل</string>
+    <string name="pro_mode">احترافي</string>
+    <string name="pro_auto">تلقائي</string>
+    <string name="pro_hist">رسم بياني</string>
+    <string name="pro_raw">RAW</string>
 </resources>

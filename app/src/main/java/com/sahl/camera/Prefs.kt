@@ -2,6 +2,8 @@ package com.sahl.camera
 
 import android.content.Context
 import android.content.SharedPreferences
+import org.json.JSONArray
+import org.json.JSONObject
 
 enum class PhotoQualityMode(val id: Int) {
     FAST(0),
@@ -43,6 +45,17 @@ enum class SaveFolder(val id: Int, val relativePath: String) {
     }
 }
 
+enum class PhotoAspectRatio(val id: Int, val label: String) {
+    RATIO_4_3(0, "4:3"),
+    RATIO_16_9(1, "16:9"),
+    RATIO_1_1(2, "1:1"),
+    FULL(3, "Full");
+
+    companion object {
+        fun fromId(id: Int) = entries.firstOrNull { it.id == id } ?: RATIO_4_3
+    }
+}
+
 class Prefs(context: Context) {
     private val sp: SharedPreferences = context.getSharedPreferences("sahl_camera_prefs", Context.MODE_PRIVATE)
 
@@ -81,4 +94,73 @@ class Prefs(context: Context) {
     var timerSeconds: Int
         get() = sp.getInt("timer_seconds", 0) // 0, 3, 10
         set(v) = sp.edit().putInt("timer_seconds", v).apply()
+
+    var aspectRatio: PhotoAspectRatio
+        get() = PhotoAspectRatio.fromId(sp.getInt("aspect_ratio", PhotoAspectRatio.RATIO_4_3.id))
+        set(v) = sp.edit().putInt("aspect_ratio", v.id).apply()
+
+    var videoStabilization: Boolean
+        get() = sp.getBoolean("video_stabilization", true)
+        set(v) = sp.edit().putBoolean("video_stabilization", v).apply()
+
+    var videoFps60: Boolean
+        get() = sp.getBoolean("video_fps_60", false)
+        set(v) = sp.edit().putBoolean("video_fps_60", v).apply()
+
+    var stripMetadata: Boolean
+        get() = sp.getBoolean("strip_metadata", false)
+        set(v) = sp.edit().putBoolean("strip_metadata", v).apply()
+}
+
+data class QrHistoryEntry(
+    val raw: String,
+    val type: String,
+    val summary: String,
+    val timestampMs: Long
+)
+
+class QrHistoryStore(context: Context) {
+    private val sp = context.getSharedPreferences("sahl_camera_qr_history", Context.MODE_PRIVATE)
+
+    fun add(parsed: QrDecoder.Companion.QrParsed) {
+        val current = getAll().filterNot { it.raw == parsed.raw }.toMutableList()
+        current.add(0, QrHistoryEntry(parsed.raw, parsed.type.name, parsed.summary, System.currentTimeMillis()))
+        val trimmed = current.take(30)
+        val arr = JSONArray()
+        for (e in trimmed) {
+            arr.put(JSONObject().apply {
+                put("raw", e.raw)
+                put("type", e.type)
+                put("summary", e.summary)
+                put("ts", e.timestampMs)
+            })
+        }
+        sp.edit().putString("entries", arr.toString()).apply()
+    }
+
+    fun getAll(): List<QrHistoryEntry> {
+        val rawJson = sp.getString("entries", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(rawJson)
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    add(
+                        QrHistoryEntry(
+                            raw = o.getString("raw"),
+                            type = o.optString("type", "TEXT"),
+                            summary = o.optString("summary", o.getString("raw")),
+                            timestampMs = o.optLong("ts", 0L)
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun clear() {
+        sp.edit().remove("entries").apply()
+    }
 }

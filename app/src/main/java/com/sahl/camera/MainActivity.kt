@@ -7,15 +7,26 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.location.Location
 import android.location.LocationManager
 import android.net.Uri
+import android.net.wifi.WifiNetworkSuggestion
+import android.os.Build
 import android.os.Bundle
 import android.os.CountDownTimer
+import android.os.Handler
+import android.os.Looper
+import android.provider.ContactsContract
 import android.provider.MediaStore
+import android.provider.Settings
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.KeyEvent
@@ -26,8 +37,10 @@ import android.view.Surface
 import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -36,13 +49,18 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : ComponentActivity() {
     private lateinit var prefs: Prefs
+    private lateinit var qrHistory: QrHistoryStore
     private lateinit var previewView: PreviewView
     private lateinit var overlayView: GridOverlayView
     private lateinit var cameraEngine: CameraEngine
     private val shutterAudio = MediaSaver.ShutterAudio()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private lateinit var permissionOverlay: LinearLayout
     private lateinit var viewfinderFrame: FrameLayout
@@ -50,15 +68,36 @@ class MainActivity : ComponentActivity() {
     private lateinit var topBar: LinearLayout
     private lateinit var btnFlash: TextView
     private lateinit var btnTorch: TextView
+    private lateinit var btnAspect: TextView
     private lateinit var btnQuality: TextView
     private lateinit var btnTimer: TextView
+    private lateinit var btnPro: TextView
+    private lateinit var btnCleanExif: TextView
+    private lateinit var btnStab: TextView
+    private lateinit var btnFps: TextView
+    private lateinit var btnQrHistory: TextView
     private lateinit var btnSettings: TextView
     private lateinit var qrBanner: TextView
     private var lastQrText: String? = null
     private val hideQrRunnable = Runnable { if (::qrBanner.isInitialized) qrBanner.visibility = View.GONE }
 
+    private lateinit var screenFlashOverlay: View
+    private var savedScreenBrightness: Float = -1f
+    private lateinit var histogramView: HistogramView
+    private lateinit var proPanel: LinearLayout
+    private lateinit var proControlRow: LinearLayout
+    private lateinit var proSliderRow: LinearLayout
+    private lateinit var proSliderLabel: TextView
+    private lateinit var proSlider: SeekBar
+    private var proCaps = ProCapabilities()
+    private var proState = ProState()
+    private var activeProControl: String = "ISO"
+
     private lateinit var timerCountdownText: TextView
+    private lateinit var recordingBadgeContainer: LinearLayout
     private lateinit var recordingBadge: TextView
+    private lateinit var micMeterView: MicMeterView
+    private lateinit var burstBadge: TextView
     private lateinit var exposureContainer: LinearLayout
     private lateinit var exposureSeek: SeekBar
 
@@ -73,7 +112,16 @@ class MainActivity : ComponentActivity() {
     private lateinit var btnShutter: View
     private lateinit var shutterInner: View
     private lateinit var btnPauseResume: TextView
+    private lateinit var btnVideoSnapshot: TextView
     private lateinit var btnFlip: TextView
+
+    private data class BurstFrame(val file: File, val rot: Int, val mirror: Boolean, val sharpness: Float, val thumb: Bitmap?)
+    private val burstActive = AtomicBoolean(false)
+    private val burstInFlight = AtomicBoolean(false)
+    private val burstFrames = mutableListOf<BurstFrame>()
+    private var burstDir: File? = null
+    private var burstRunnable: Runnable? = null
+    private val burstCounter = AtomicInteger(0)
 
     private var isVideoMode = false
     private var isRecording = false
@@ -105,6 +153,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         SahlCore.catchCrashes(this)
         prefs = Prefs(this)
+        qrHistory = QrHistoryStore(this)
         if (prefs.photoMode == PhotoQualityMode.HDR) prefs.photoMode = PhotoQualityMode.QUALITY
         shutterAudio.preload()
         UpdatePrompt.checkOnStart(this)
@@ -137,15 +186,29 @@ class MainActivity : ComponentActivity() {
                     exposureContainer.visibility = View.GONE
                 }
             }
-            onRecordingStateChanged = { rec, paused, sec ->
+            onRecordingStateChanged = { rec, paused, sec, amp ->
                 isRecording = rec
                 isPaused = paused
-                updateRecordingUi(sec)
+                updateRecordingUi(sec, amp)
             }
             onExtensionsProbed = {
                 refreshTopBarLabels()
             }
+            onProCapabilitiesChanged = { caps ->
+                proCaps = caps
+                runOnUiThread {
+                    refreshTopBarLabels()
+                    rebuildProControls()
+                }
+            }
+            onVideoCapabilitiesChanged = { _, _ ->
+                runOnUiThread { refreshTopBarLabels() }
+            }
+            onHistogramUpdated = { bins ->
+                if (::histogramView.isInitialized) histogramView.updateBins(bins)
+            }
             onQrDetected = { text ->
+                qrHistory.add(QrDecoder.parse(text))
                 showQrBanner(text)
             }
             onError = { msg ->
@@ -181,12 +244,15 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         orientationListener.enable()
         overlayView.gridMode = prefs.gridMode
+        refreshTopBarLabels()
         if (hasCameraPermission()) {
             refreshThumbnail()
         }
     }
 
     override fun onPause() {
+        restoreScreenFlash()
+        stopBurstCapture(showReview = false)
         orientationListener.disable()
         super.onPause()
     }
@@ -216,10 +282,24 @@ class MainActivity : ComponentActivity() {
             videoResolution = prefs.videoResolution,
             flashMode = prefs.flashMode,
             videoMode = isVideoMode,
+            aspectRatio = prefs.aspectRatio,
+            videoStabilization = prefs.videoStabilization,
+            videoFps60 = prefs.videoFps60,
             onReady = {
                 refreshTopBarLabels()
                 refreshThumbnail()
             }
+        )
+    }
+
+    private fun rebindCamera() {
+        cameraEngine.bindUseCases(
+            photoMode = prefs.photoMode,
+            videoResolution = prefs.videoResolution,
+            flashMode = prefs.flashMode,
+            aspectRatio = prefs.aspectRatio,
+            videoStabilization = prefs.videoStabilization,
+            videoFps60 = prefs.videoFps60
         )
     }
 
@@ -235,8 +315,21 @@ class MainActivity : ComponentActivity() {
         val mainColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
+            setOnApplyWindowInsetsListener { v, insets ->
+                val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars())
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                insets
+            }
         }
         root.addView(mainColumn, FrameLayout.LayoutParams(-1, -1))
+
+        screenFlashOverlay = View(this).apply {
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                setColor(0xE8FFF4E0.toInt())
+                setStroke((14 * dp).toInt(), 0xFFFFE0B2.toInt())
+            }
+        }
 
         viewfinderFrame = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -272,7 +365,14 @@ class MainActivity : ComponentActivity() {
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 if (!isRecording) {
-                    cameraEngine.flipCamera(prefs.photoMode, prefs.videoResolution, prefs.flashMode)
+                    cameraEngine.flipCamera(
+                        prefs.photoMode,
+                        prefs.videoResolution,
+                        prefs.flashMode,
+                        prefs.aspectRatio,
+                        prefs.videoStabilization,
+                        prefs.videoFps60
+                    )
                     refreshTopBarLabels()
                 }
                 return true
@@ -284,26 +384,26 @@ class MainActivity : ComponentActivity() {
             true
         }
 
-        // Top Bar
+        // Top Bar (horizontally scrollable if needed on narrow screens)
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.BLACK)
-            setPadding((14 * dp).toInt(), (40 * dp).toInt(), (14 * dp).toInt(), (10 * dp).toInt())
+            setPadding((10 * dp).toInt(), (10 * dp).toInt(), (10 * dp).toInt(), (10 * dp).toInt())
         }
 
         fun topPill(initial: String, onClick: () -> Unit): TextView = TextView(this).apply {
             text = initial
-            textSize = 13f
+            textSize = 12.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 setColor(Color.argb(180, 32, 32, 32))
-                cornerRadius = 18 * dp
+                cornerRadius = 16 * dp
             }
-            setPadding((12 * dp).toInt(), (7 * dp).toInt(), (12 * dp).toInt(), (7 * dp).toInt())
-            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = (8 * dp).toInt() }
+            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = (6 * dp).toInt() }
             setOnClickListener { onClick() }
         }
 
@@ -315,6 +415,14 @@ class MainActivity : ComponentActivity() {
         btnTorch = topPill("💡") {
             cameraEngine.toggleTorch()
             refreshTopBarLabels()
+        }
+        btnAspect = topPill("") {
+            if (!isVideoMode && !isRecording) {
+                prefs.aspectRatio = PhotoAspectRatio.fromId((prefs.aspectRatio.id + 1) % PhotoAspectRatio.entries.size)
+                refreshModeTabs()
+                refreshTopBarLabels()
+                rebindCamera()
+            }
         }
         btnQuality = topPill("") {
             if (!isVideoMode) {
@@ -331,6 +439,42 @@ class MainActivity : ComponentActivity() {
                 refreshTopBarLabels()
             }
         }
+        btnPro = topPill(getString(R.string.pro_mode)) {
+            if (!isVideoMode && proCaps.hasAnyManual) {
+                proState = proState.copy(enabled = !proState.enabled)
+                proPanel.visibility = if (proState.enabled) View.VISIBLE else View.GONE
+                cameraEngine.applyProState(proState)
+                cameraEngine.setHistogramEnabled(proState.enabled && proState.showHistogram)
+                histogramView.visibility = if (proState.enabled && proState.showHistogram) View.VISIBLE else View.GONE
+                refreshTopBarLabels()
+            }
+        }
+        btnCleanExif = topPill("🛡") {
+            prefs.stripMetadata = !prefs.stripMetadata
+            refreshTopBarLabels()
+            Toast.makeText(
+                this,
+                if (prefs.stripMetadata) getString(R.string.clean_exif_on) else getString(R.string.setting_strip_metadata),
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        btnStab = topPill("EIS") {
+            if (isVideoMode && !isRecording) {
+                prefs.videoStabilization = !prefs.videoStabilization
+                refreshTopBarLabels()
+                rebindCamera()
+            }
+        }
+        btnFps = topPill("30") {
+            if (isVideoMode && !isRecording) {
+                prefs.videoFps60 = !prefs.videoFps60
+                refreshTopBarLabels()
+                rebindCamera()
+            }
+        }
+        btnQrHistory = topPill("🕒") {
+            showQrHistoryDialog()
+        }
         val spacer = View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
         btnSettings = topPill("⚙") {
             if (!isRecording) startActivity(Intent(this, SettingsActivity::class.java))
@@ -340,13 +484,25 @@ class MainActivity : ComponentActivity() {
 
         topBar.addView(btnFlash)
         topBar.addView(btnTorch)
+        topBar.addView(btnAspect)
         topBar.addView(btnQuality)
         topBar.addView(btnTimer)
+        topBar.addView(btnPro)
+        topBar.addView(btnCleanExif)
+        topBar.addView(btnStab)
+        topBar.addView(btnFps)
+        topBar.addView(btnQrHistory)
         topBar.addView(spacer)
         topBar.addView(btnSettings)
         val screenW = resources.displayMetrics.widthPixels
         val fourByThreeH = (screenW * 4f / 3f).toInt()
-        mainColumn.addView(topBar, LinearLayout.LayoutParams(-1, -2))
+        val topScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFillViewport = true
+            setBackgroundColor(Color.BLACK)
+            addView(topBar, FrameLayout.LayoutParams(-2, -2))
+        }
+        mainColumn.addView(topScroll, LinearLayout.LayoutParams(-1, -2))
         mainColumn.addView(viewfinderFrame, LinearLayout.LayoutParams(-1, fourByThreeH))
 
         qrBanner = TextView(this).apply {
@@ -371,20 +527,56 @@ class MainActivity : ComponentActivity() {
             }
         )
 
-        // Recording Timer Badge
+        // Histogram overlay (top-end of viewfinder)
+        histogramView = HistogramView(this).apply { visibility = View.GONE }
+        viewfinderFrame.addView(
+            histogramView,
+            FrameLayout.LayoutParams((128 * dp).toInt(), (56 * dp).toInt()).apply {
+                gravity = Gravity.TOP or Gravity.END
+                topMargin = (12 * dp).toInt()
+                marginEnd = (12 * dp).toInt()
+            }
+        )
+
+        // Recording Timer Badge + Live Mic Level Meter
+        recordingBadgeContainer = LinearLayout(this).apply {
+            visibility = View.GONE
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.argb(215, 210, 35, 35))
+                cornerRadius = 14 * dp
+            }
+            setPadding((12 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+        }
         recordingBadge = TextView(this).apply {
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+        }
+        micMeterView = MicMeterView(this)
+        recordingBadgeContainer.addView(recordingBadge)
+        recordingBadgeContainer.addView(micMeterView, LinearLayout.LayoutParams((28 * dp).toInt(), (14 * dp).toInt()).apply {
+            marginStart = (8 * dp).toInt()
+        })
+        root.addView(recordingBadgeContainer, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            topMargin = (64 * dp).toInt()
+        })
+
+        // Burst Count Badge
+        burstBadge = TextView(this).apply {
             visibility = View.GONE
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             background = GradientDrawable().apply {
-                setColor(Color.argb(210, 210, 35, 35))
+                setColor(0xDD0E6B4E.toInt())
                 cornerRadius = 14 * dp
             }
-            setPadding((12 * dp).toInt(), (5 * dp).toInt(), (12 * dp).toInt(), (5 * dp).toInt())
+            setPadding((14 * dp).toInt(), (6 * dp).toInt(), (14 * dp).toInt(), (6 * dp).toInt())
         }
-        root.addView(recordingBadge, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-            topMargin = (96 * dp).toInt()
+        root.addView(burstBadge, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            topMargin = (64 * dp).toInt()
         })
 
         // Timer Countdown Center Text
@@ -467,10 +659,45 @@ class MainActivity : ComponentActivity() {
         zoomBar.addView(zoom1x)
         zoomBar.addView(zoom2x)
 
+        // Pro Manual Control Strip (collapsible)
+        proPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                setColor(Color.argb(185, 16, 18, 22))
+                cornerRadius = 16 * dp
+            }
+            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
+        }
+        proControlRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        proSliderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(0, (4 * dp).toInt(), 0, 0)
+        }
+        proSliderLabel = TextView(this).apply {
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, (8 * dp).toInt(), 0)
+        }
+        proSlider = SeekBar(this).apply {
+            layoutParams = LinearLayout.LayoutParams((170 * dp).toInt(), -2)
+        }
+        proSliderRow.addView(proSliderLabel)
+        proSliderRow.addView(proSlider)
+        proPanel.addView(proControlRow)
+        proPanel.addView(proSliderRow)
+
         val viewfinderControls = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
         }
+        viewfinderControls.addView(proPanel, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = (6 * dp).toInt() })
         viewfinderControls.addView(exposureContainer, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = (6 * dp).toInt() })
         viewfinderControls.addView(zoomBar)
         viewfinderFrame.addView(
@@ -497,7 +724,21 @@ class MainActivity : ComponentActivity() {
                     requestNeededPermissions()
                 }
                 isVideoMode = video
-                cameraEngine.start(prefs.photoMode, prefs.videoResolution, prefs.flashMode, isVideoMode) {
+                if (isVideoMode && proState.enabled) {
+                    proState = proState.copy(enabled = false)
+                    proPanel.visibility = View.GONE
+                    histogramView.visibility = View.GONE
+                    cameraEngine.setHistogramEnabled(false)
+                }
+                cameraEngine.start(
+                    photoMode = prefs.photoMode,
+                    videoResolution = prefs.videoResolution,
+                    flashMode = prefs.flashMode,
+                    videoMode = isVideoMode,
+                    aspectRatio = prefs.aspectRatio,
+                    videoStabilization = prefs.videoStabilization,
+                    videoFps60 = prefs.videoFps60
+                ) {
                     refreshTopBarLabels()
                 }
                 refreshModeTabs()
@@ -551,6 +792,22 @@ class MainActivity : ComponentActivity() {
         shutterOuter.addView(shutterInner, FrameLayout.LayoutParams((62 * dp).toInt(), (62 * dp).toInt(), Gravity.CENTER))
         btnShutter = shutterOuter
         btnShutter.setOnClickListener { onShutterPressed() }
+        btnShutter.setOnLongClickListener {
+            if (!isVideoMode && !isExternalImageIntent && !isExternalVideoIntent && hasCameraPermission() && !proState.captureRaw) {
+                startBurstCapture()
+                true
+            } else {
+                false
+            }
+        }
+        btnShutter.setOnTouchListener { _, event ->
+            if (burstActive.get() && (event.action == MotionEvent.ACTION_UP || event.action == MotionEvent.ACTION_CANCEL)) {
+                stopBurstCapture(showReview = true)
+                true
+            } else {
+                false
+            }
+        }
 
         val rightSlot = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
@@ -566,7 +823,14 @@ class MainActivity : ComponentActivity() {
             }
             setOnClickListener {
                 if (!isRecording) {
-                    cameraEngine.flipCamera(prefs.photoMode, prefs.videoResolution, prefs.flashMode)
+                    cameraEngine.flipCamera(
+                        prefs.photoMode,
+                        prefs.videoResolution,
+                        prefs.flashMode,
+                        prefs.aspectRatio,
+                        prefs.videoStabilization,
+                        prefs.videoFps60
+                    )
                     refreshTopBarLabels()
                 }
             }
@@ -583,8 +847,38 @@ class MainActivity : ComponentActivity() {
             }
             setOnClickListener { cameraEngine.togglePauseRecording(isPaused) }
         }
+        btnVideoSnapshot = TextView(this).apply {
+            visibility = View.GONE
+            text = "📷"
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(180, 50, 50, 50))
+            }
+            setOnClickListener {
+                val loc = if (prefs.saveLocation) getLastKnownLocation() else null
+                overlayView.triggerShutterBlink()
+                shutterAudio.playShutter(prefs.shutterSound)
+                cameraEngine.takeVideoSnapshot(
+                    folder = prefs.saveFolder,
+                    mirrorFront = prefs.mirrorFront,
+                    location = loc,
+                    stripMetadata = prefs.stripMetadata,
+                    onSaved = { uri ->
+                        updateThumbnailFromUri(uri, false)
+                        Toast.makeText(this@MainActivity, getString(R.string.saved_photo), Toast.LENGTH_SHORT).show()
+                    },
+                    onFailed = { msg ->
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                    }
+                )
+            }
+        }
         rightSlot.addView(btnFlip, FrameLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt(), Gravity.CENTER))
         rightSlot.addView(btnPauseResume, FrameLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt(), Gravity.CENTER))
+        rightSlot.addView(btnVideoSnapshot, FrameLayout.LayoutParams((44 * dp).toInt(), (44 * dp).toInt(), Gravity.END or Gravity.CENTER_VERTICAL))
 
         shutterRow.addView(thumbSlot)
         shutterRow.addView(shutterOuter)
@@ -615,6 +909,7 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { requestNeededPermissions() }
         })
         root.addView(permissionOverlay, FrameLayout.LayoutParams(-1, -1))
+        root.addView(screenFlashOverlay, FrameLayout.LayoutParams(-1, -1))
 
         setContentView(root)
         refreshTopBarLabels()
@@ -628,7 +923,7 @@ class MainActivity : ComponentActivity() {
         val idx = available.indexOf(prefs.photoMode)
         val next = available[(idx + 1) % available.size]
         prefs.photoMode = next
-        cameraEngine.bindUseCases(photoMode = next, videoResolution = prefs.videoResolution, flashMode = prefs.flashMode)
+        rebindCamera()
         refreshTopBarLabels()
     }
 
@@ -646,8 +941,31 @@ class MainActivity : ComponentActivity() {
             setColor(if (torchOn) 0xFF0E6B4E.toInt() else 0x88222222.toInt())
             cornerRadius = resources.displayMetrics.density * 16f
         }
+        btnAspect.visibility = if (isVideoMode) View.GONE else View.VISIBLE
+        btnAspect.text = prefs.aspectRatio.label
         btnQuality.visibility = if (isVideoMode) View.GONE else View.VISIBLE
         btnTimer.visibility = if (isVideoMode) View.GONE else View.VISIBLE
+        btnPro.visibility = if (!isVideoMode && proCaps.hasAnyManual) View.VISIBLE else View.GONE
+        btnPro.background = GradientDrawable().apply {
+            setColor(if (proState.enabled) 0xFF0E6B4E.toInt() else 0xB4202020.toInt())
+            cornerRadius = resources.displayMetrics.density * 16f
+        }
+        btnCleanExif.background = GradientDrawable().apply {
+            setColor(if (prefs.stripMetadata) 0xFF0E6B4E.toInt() else 0xB4202020.toInt())
+            cornerRadius = resources.displayMetrics.density * 16f
+        }
+        btnStab.visibility = if (isVideoMode && ::cameraEngine.isInitialized && cameraEngine.supportsVideoStabilization) View.VISIBLE else View.GONE
+        btnStab.background = GradientDrawable().apply {
+            setColor(if (prefs.videoStabilization) 0xFF0E6B4E.toInt() else 0xB4202020.toInt())
+            cornerRadius = resources.displayMetrics.density * 16f
+        }
+        btnFps.visibility = if (isVideoMode && ::cameraEngine.isInitialized && cameraEngine.supportsVideo60Fps) View.VISIBLE else View.GONE
+        btnFps.text = if (prefs.videoFps60) "60" else "30"
+        btnFps.background = GradientDrawable().apply {
+            setColor(if (prefs.videoFps60) 0xFF0E6B4E.toInt() else 0xB4202020.toInt())
+            cornerRadius = resources.displayMetrics.density * 16f
+        }
+        btnQrHistory.visibility = if (isVideoMode) View.GONE else View.VISIBLE
 
         btnQuality.text = when (prefs.photoMode) {
             PhotoQualityMode.FAST -> getString(R.string.mode_fast)
@@ -697,6 +1015,11 @@ class MainActivity : ComponentActivity() {
                 })
             }
             QrDecoder.Companion.QrType.WIFI -> {
+                if (!parsed.wifiSsid.isNullOrBlank()) {
+                    actions.add("📶 ${getString(R.string.qr_wifi_connect)}" to {
+                        connectToWifi(parsed)
+                    })
+                }
                 if (!parsed.wifiPassword.isNullOrEmpty()) {
                     actions.add("🔑 ${getString(R.string.qr_copy_password)}" to {
                         val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
@@ -704,10 +1027,15 @@ class MainActivity : ComponentActivity() {
                         Toast.makeText(this, getString(R.string.qr_copied), Toast.LENGTH_SHORT).show()
                     })
                 }
-                actions.add("📶 ${getString(R.string.qr_wifi_settings)}" to {
+                actions.add("⚙ ${getString(R.string.qr_wifi_settings)}" to {
                     try {
-                        startActivity(Intent(android.provider.Settings.ACTION_WIFI_SETTINGS))
+                        startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
                     } catch (_: Exception) {}
+                })
+            }
+            QrDecoder.Companion.QrType.CONTACT -> {
+                actions.add("👤 ${getString(R.string.qr_add_contact)}" to {
+                    addContactFromQr(parsed.contact)
                 })
             }
             QrDecoder.Companion.QrType.TEL -> {
@@ -759,6 +1087,9 @@ class MainActivity : ComponentActivity() {
                 putExtra(Intent.EXTRA_TEXT, parsed.raw)
             }
             startActivity(Intent.createChooser(share, null))
+        })
+        actions.add("🕒 ${getString(R.string.qr_history)}" to {
+            showQrHistoryDialog()
         })
 
         val dp = resources.displayMetrics.density
@@ -820,9 +1151,28 @@ class MainActivity : ComponentActivity() {
             viewfinderFrame.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
             bottomContainer.layoutParams = LinearLayout.LayoutParams(-1, -2)
         } else {
-            previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
-            viewfinderFrame.layoutParams = LinearLayout.LayoutParams(-1, (screenW * 4f / 3f).toInt())
-            bottomContainer.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+            when (prefs.aspectRatio) {
+                PhotoAspectRatio.RATIO_4_3 -> {
+                    previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
+                    viewfinderFrame.layoutParams = LinearLayout.LayoutParams(-1, (screenW * 4f / 3f).toInt())
+                    bottomContainer.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+                }
+                PhotoAspectRatio.RATIO_16_9 -> {
+                    previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
+                    viewfinderFrame.layoutParams = LinearLayout.LayoutParams(-1, (screenW * 16f / 9f).toInt())
+                    bottomContainer.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+                }
+                PhotoAspectRatio.RATIO_1_1 -> {
+                    previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
+                    viewfinderFrame.layoutParams = LinearLayout.LayoutParams(-1, screenW)
+                    bottomContainer.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+                }
+                PhotoAspectRatio.FULL -> {
+                    previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
+                    viewfinderFrame.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+                    bottomContainer.layoutParams = LinearLayout.LayoutParams(-1, -2)
+                }
+            }
         }
     }
 
@@ -838,15 +1188,17 @@ class MainActivity : ComponentActivity() {
         (zoom2x.background as? GradientDrawable)?.setColor(if (currentZoom > 1.6f) activeBg else idleBg)
     }
 
-    private fun updateRecordingUi(durationSec: Long) {
+    private fun updateRecordingUi(durationSec: Long, audioAmplitude: Double = 0.0) {
         if (isRecording) {
-            recordingBadge.visibility = View.VISIBLE
+            recordingBadgeContainer.visibility = View.VISIBLE
             val mins = durationSec / 60
             val secs = durationSec % 60
             recordingBadge.text = String.format("%02d:%02d", mins, secs)
+            micMeterView.setAmplitude(if (isPaused) 0.0 else audioAmplitude)
             btnFlip.visibility = View.GONE
             btnPauseResume.visibility = View.VISIBLE
             btnPauseResume.text = if (isPaused) "▶" else "⏸"
+            btnVideoSnapshot.visibility = if (::cameraEngine.isInitialized && cameraEngine.canTakeVideoSnapshot) View.VISIBLE else View.GONE
             topBar.visibility = View.INVISIBLE
             (shutterInner.background as? GradientDrawable)?.apply {
                 shape = GradientDrawable.RECTANGLE
@@ -854,9 +1206,11 @@ class MainActivity : ComponentActivity() {
                 setColor(Color.parseColor("#E53935"))
             }
         } else {
-            recordingBadge.visibility = View.GONE
+            recordingBadgeContainer.visibility = View.GONE
+            micMeterView.setAmplitude(0.0)
             btnFlip.visibility = View.VISIBLE
             btnPauseResume.visibility = View.GONE
+            btnVideoSnapshot.visibility = View.GONE
             topBar.visibility = View.VISIBLE
             (shutterInner.background as? GradientDrawable)?.apply {
                 shape = GradientDrawable.OVAL
@@ -912,6 +1266,41 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun executePhotoCapture() {
+        val isFront = cameraEngine.lensFacing == CameraSelector.LENS_FACING_FRONT
+        val needsScreenFlash = isFront && (prefs.flashMode == 1 || (prefs.flashMode == 0 && cameraEngine.isLowLight()))
+        if (needsScreenFlash) {
+            triggerScreenFlash {
+                performPhotoCaptureInternal { restoreScreenFlash() }
+            }
+        } else {
+            performPhotoCaptureInternal {}
+        }
+    }
+
+    private fun triggerScreenFlash(onReady: () -> Unit) {
+        val lp = window.attributes
+        if (savedScreenBrightness < 0f) {
+            savedScreenBrightness = lp.screenBrightness
+        }
+        lp.screenBrightness = 1.0f
+        window.attributes = lp
+        screenFlashOverlay.visibility = View.VISIBLE
+        mainHandler.postDelayed(onReady, 220L)
+    }
+
+    private fun restoreScreenFlash() {
+        if (::screenFlashOverlay.isInitialized) {
+            screenFlashOverlay.visibility = View.GONE
+        }
+        if (savedScreenBrightness >= -1f && window.attributes.screenBrightness == 1.0f) {
+            val lp = window.attributes
+            lp.screenBrightness = savedScreenBrightness
+            window.attributes = lp
+            savedScreenBrightness = -1f
+        }
+    }
+
+    private fun performPhotoCaptureInternal(onDone: () -> Unit) {
         overlayView.triggerShutterBlink()
         shutterAudio.playShutter(prefs.shutterSound)
 
@@ -921,31 +1310,53 @@ class MainActivity : ComponentActivity() {
                 outputUri = outUri,
                 mirrorFront = prefs.mirrorFront,
                 onSaved = {
+                    onDone()
                     setResult(RESULT_OK)
                     finish()
                 },
                 onFailed = { msg ->
+                    onDone()
                     Toast.makeText(this, "${getString(R.string.capture_failed)}: $msg", Toast.LENGTH_SHORT).show()
                 }
             )
             return
         }
 
-        val loc = if (prefs.saveLocation) getLastKnownLocation() else null
+        val loc = if (prefs.saveLocation && !prefs.stripMetadata) getLastKnownLocation() else null
         val onSaved: (Uri) -> Unit = { uri ->
+            onDone()
             if (isExternalImageIntent) {
                 setResult(RESULT_OK, Intent().setData(uri))
                 finish()
             } else {
                 lastMediaUri = uri
                 lastMediaIsVideo = false
-                if (prefs.photoMode == PhotoQualityMode.FAST) {
+                if (prefs.photoMode == PhotoQualityMode.FAST && prefs.aspectRatio != PhotoAspectRatio.RATIO_1_1) {
+                    updateThumbnailFromUri(uri, false)
+                } else if (proState.enabled && proState.captureRaw) {
                     updateThumbnailFromUri(uri, false)
                 }
             }
         }
         val onFailed: (String) -> Unit = { msg ->
+            onDone()
             Toast.makeText(this, "${getString(R.string.capture_failed)}: $msg", Toast.LENGTH_SHORT).show()
+        }
+
+        if (proState.enabled && proState.captureRaw && proCaps.supportsRaw) {
+            cameraEngine.takeRawPhoto(
+                photoMode = prefs.photoMode,
+                videoResolution = prefs.videoResolution,
+                flashMode = prefs.flashMode,
+                aspectRatio = prefs.aspectRatio,
+                folder = prefs.saveFolder,
+                location = loc,
+                stripMetadata = prefs.stripMetadata,
+                proState = proState,
+                onSaved = onSaved,
+                onFailed = onFailed
+            )
+            return
         }
 
         cameraEngine.takePhoto(
@@ -953,6 +1364,8 @@ class MainActivity : ComponentActivity() {
             mirrorFront = prefs.mirrorFront,
             location = loc,
             enhanceHd = prefs.photoMode != PhotoQualityMode.FAST,
+            stripMetadata = prefs.stripMetadata,
+            cropToSquare = prefs.aspectRatio == PhotoAspectRatio.RATIO_1_1,
             onQuickThumbnail = { bmp -> btnThumbnail.setImageBitmap(bmp) },
             onSaved = onSaved,
             onFailed = onFailed
@@ -1024,5 +1437,462 @@ class MainActivity : ComponentActivity() {
             return true
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    private fun addContactFromQr(contact: QrDecoder.Companion.QrContact?) {
+        val intent = Intent(Intent.ACTION_INSERT).apply {
+            type = ContactsContract.Contacts.CONTENT_TYPE
+            contact?.name?.let { putExtra(ContactsContract.Intents.Insert.NAME, it) }
+            contact?.phone?.let { putExtra(ContactsContract.Intents.Insert.PHONE, it) }
+            contact?.email?.let { putExtra(ContactsContract.Intents.Insert.EMAIL, it) }
+            contact?.org?.let { putExtra(ContactsContract.Intents.Insert.COMPANY, it) }
+            contact?.address?.let { putExtra(ContactsContract.Intents.Insert.POSTAL, it) }
+            contact?.note?.let { putExtra(ContactsContract.Intents.Insert.NOTES, it) }
+        }
+        val sahlIntent = Intent(intent).setPackage("com.sahl.contacts")
+        try {
+            startActivity(sahlIntent)
+        } catch (_: Exception) {
+            try {
+                startActivity(intent)
+            } catch (_: Exception) {
+                Toast.makeText(this, "No contacts app found", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun connectToWifi(parsed: QrDecoder.Companion.QrParsed) {
+        val ssid = parsed.wifiSsid
+        if (!ssid.isNullOrBlank()) {
+            try {
+                val builder = WifiNetworkSuggestion.Builder().setSsid(ssid)
+                val pass = parsed.wifiPassword
+                val sec = parsed.wifiSecurity?.uppercase() ?: ""
+                if (!pass.isNullOrEmpty() && sec != "NOPASS") {
+                    if (sec.contains("WPA3") || sec.contains("SAE")) {
+                        builder.setWpa3Passphrase(pass)
+                    } else {
+                        builder.setWpa2Passphrase(pass)
+                    }
+                }
+                if (parsed.wifiHidden) {
+                    builder.setIsHiddenSsid(true)
+                }
+                val bundle = Bundle().apply {
+                    putParcelableArrayList(Settings.EXTRA_WIFI_NETWORK_LIST, arrayListOf(builder.build()))
+                }
+                val addIntent = Intent(Settings.ACTION_WIFI_ADD_NETWORKS).putExtras(bundle)
+                startActivity(addIntent)
+                return
+            } catch (_: Exception) { }
+        }
+        try {
+            startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+        } catch (_: Exception) { }
+    }
+
+    private fun showQrHistoryDialog() {
+        val entries = qrHistory.getAll()
+        val dp = resources.displayMetrics.density
+        if (entries.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle(R.string.qr_history)
+                .setMessage(R.string.qr_history_empty)
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+            return
+        }
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (8 * dp).toInt())
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.qr_history)
+            .setView(ScrollView(this).apply { addView(list) })
+            .setNeutralButton(R.string.qr_history_clear) { _, _ ->
+                qrHistory.clear()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+
+        for (e in entries) {
+            val row = TextView(this).apply {
+                text = "${e.type} · ${e.summary}"
+                textSize = 14f
+                setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
+                background = GradientDrawable().apply {
+                    setColor(0x18888888)
+                    cornerRadius = 10 * dp
+                }
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = (6 * dp).toInt() }
+                setOnClickListener {
+                    dialog.dismiss()
+                    showQrDialog(e.raw)
+                }
+            }
+            list.addView(row)
+        }
+        dialog.show()
+    }
+
+    private fun rebuildProControls() {
+        if (!::proControlRow.isInitialized) return
+        proControlRow.removeAllViews()
+        val dp = resources.displayMetrics.density
+        fun proChip(label: String, active: Boolean, onClick: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding((9 * dp).toInt(), (5 * dp).toInt(), (9 * dp).toInt(), (5 * dp).toInt())
+            background = GradientDrawable().apply {
+                setColor(if (active) 0xFF0E6B4E.toInt() else 0xAA2B2E33.toInt())
+                cornerRadius = 12 * dp
+            }
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = (5 * dp).toInt() }
+            setOnClickListener { onClick() }
+        }
+
+        if (proCaps.supportsIso) {
+            proControlRow.addView(proChip(proState.iso?.let { "ISO $it" } ?: "ISO", activeProControl == "ISO" && proSliderRow.visibility == View.VISIBLE) {
+                showProSlider("ISO")
+            })
+        }
+        if (proCaps.supportsShutter) {
+            proControlRow.addView(proChip(proState.shutterNs?.let { ProMath.formatShutterNs(it) } ?: "S", activeProControl == "S" && proSliderRow.visibility == View.VISIBLE) {
+                showProSlider("S")
+            })
+        }
+        if (proCaps.supportsManualFocus) {
+            proControlRow.addView(proChip(if (proState.focusDistance != null) "MF" else "AF", activeProControl == "MF" && proSliderRow.visibility == View.VISIBLE) {
+                showProSlider("MF")
+            })
+        }
+        if (proCaps.supportsWhiteBalance) {
+            proControlRow.addView(proChip("WB:${proState.wbPreset.label}", proState.wbPreset != WbPreset.AUTO) {
+                val presets = WbPreset.entries
+                val next = presets[(presets.indexOf(proState.wbPreset) + 1) % presets.size]
+                proState = proState.copy(wbPreset = next)
+                cameraEngine.applyProState(proState)
+                if (next == WbPreset.KELVIN) showProSlider("WB") else proSliderRow.visibility = View.GONE
+                rebuildProControls()
+            })
+        }
+        proControlRow.addView(proChip(getString(R.string.pro_hist), proState.showHistogram) {
+            val next = !proState.showHistogram
+            proState = proState.copy(showHistogram = next)
+            cameraEngine.setHistogramEnabled(proState.enabled && next)
+            histogramView.visibility = if (proState.enabled && next) View.VISIBLE else View.GONE
+            rebuildProControls()
+        })
+        if (proCaps.supportsRaw) {
+            proControlRow.addView(proChip(getString(R.string.pro_raw), proState.captureRaw) {
+                proState = proState.copy(captureRaw = !proState.captureRaw)
+                rebuildProControls()
+            })
+        }
+        proControlRow.addView(proChip(getString(R.string.pro_auto), false) {
+            proState = ProState(enabled = true, showHistogram = proState.showHistogram)
+            proSliderRow.visibility = View.GONE
+            cameraEngine.applyProState(proState)
+            rebuildProControls()
+        })
+    }
+
+    private fun showProSlider(mode: String) {
+        if (proSliderRow.visibility == View.VISIBLE && activeProControl == mode) {
+            proSliderRow.visibility = View.GONE
+            rebuildProControls()
+            return
+        }
+        activeProControl = mode
+        proSliderRow.visibility = View.VISIBLE
+        proSlider.setOnSeekBarChangeListener(null)
+
+        when (mode) {
+            "ISO" -> {
+                val range = proCaps.isoRange ?: return
+                proSlider.max = 100
+                val cur = proState.iso ?: range.lower
+                val prog = ((cur - range.lower).toFloat() / (range.upper - range.lower).coerceAtLeast(1) * 100f).toInt().coerceIn(0, 100)
+                proSlider.progress = prog
+                proSliderLabel.text = "ISO ${proState.iso ?: "Auto"}"
+                proSlider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                        if (!fromUser) return
+                        val v = range.lower + ((range.upper - range.lower) * p / 100f).toInt()
+                        proState = proState.copy(iso = v)
+                        proSliderLabel.text = "ISO $v"
+                        cameraEngine.applyProState(proState)
+                    }
+                    override fun onStartTrackingTouch(sb: SeekBar?) {}
+                    override fun onStopTrackingTouch(sb: SeekBar?) { rebuildProControls() }
+                })
+            }
+            "S" -> {
+                val range = proCaps.shutterRangeNs ?: return
+                val minNs = range.lower.coerceAtLeast(100_000L)
+                val maxNs = range.upper.coerceAtMost(2_000_000_000L)
+                proSlider.max = 100
+                proSlider.progress = 50
+                proSliderLabel.text = proState.shutterNs?.let { ProMath.formatShutterNs(it) } ?: "Auto"
+                proSlider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                        if (!fromUser) return
+                        val ratio = p / 100.0
+                        val ns = (minNs * Math.pow((maxNs.toDouble() / minNs.toDouble()), ratio)).toLong()
+                        proState = proState.copy(shutterNs = ns)
+                        proSliderLabel.text = ProMath.formatShutterNs(ns)
+                        cameraEngine.applyProState(proState)
+                    }
+                    override fun onStartTrackingTouch(sb: SeekBar?) {}
+                    override fun onStopTrackingTouch(sb: SeekBar?) { rebuildProControls() }
+                })
+            }
+            "MF" -> {
+                val maxD = proCaps.minFocusDistance
+                proSlider.max = 100
+                val cur = proState.focusDistance ?: 0f
+                proSlider.progress = ((cur / maxD.coerceAtLeast(0.01f)) * 100f).toInt().coerceIn(0, 100)
+                proSliderLabel.text = "MF ${String.format(java.util.Locale.US, "%.1f", cur)}"
+                proSlider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                        if (!fromUser) return
+                        val dist = maxD * (p / 100f)
+                        proState = proState.copy(focusDistance = dist)
+                        proSliderLabel.text = "MF ${String.format(java.util.Locale.US, "%.1f", dist)}"
+                        cameraEngine.applyProState(proState)
+                    }
+                    override fun onStartTrackingTouch(sb: SeekBar?) {}
+                    override fun onStopTrackingTouch(sb: SeekBar?) { rebuildProControls() }
+                })
+            }
+            "WB" -> {
+                proSlider.max = 80
+                proSlider.progress = ((proState.wbKelvin - 2000) / 100).coerceIn(0, 80)
+                proSliderLabel.text = "${proState.wbKelvin}K"
+                proSlider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                        if (!fromUser) return
+                        val k = 2000 + p * 100
+                        proState = proState.copy(wbKelvin = k)
+                        proSliderLabel.text = "${k}K"
+                        cameraEngine.applyProState(proState)
+                    }
+                    override fun onStartTrackingTouch(sb: SeekBar?) {}
+                    override fun onStopTrackingTouch(sb: SeekBar?) { rebuildProControls() }
+                })
+            }
+        }
+        rebuildProControls()
+    }
+
+    private fun startBurstCapture() {
+        if (burstActive.getAndSet(true)) return
+        burstFrames.clear()
+        burstCounter.set(0)
+        val dir = File(cacheDir, "burst_${System.currentTimeMillis()}").apply { mkdirs() }
+        burstDir = dir
+        burstBadge.visibility = View.VISIBLE
+        burstBadge.text = getString(R.string.burst_count, 0)
+
+        val tick = object : Runnable {
+            override fun run() {
+                if (!burstActive.get() || burstCounter.get() >= 20) {
+                    if (burstCounter.get() >= 20) stopBurstCapture(showReview = true)
+                    return
+                }
+                if (!burstInFlight.getAndSet(true)) {
+                    cameraEngine.takeBurstFrame(
+                        onFrame = { bytes, rot, mirror ->
+                            try {
+                                val idx = burstCounter.incrementAndGet()
+                                val f = File(dir, "frame_$idx.jpg")
+                                f.writeBytes(bytes)
+                                val thumb = HdEnhancer.decodeQuickThumbnail(bytes, rot, mirror && prefs.mirrorFront)
+                                val sharp = if (thumb != null) {
+                                    val px = IntArray(thumb.width * thumb.height)
+                                    thumb.getPixels(px, 0, thumb.width, 0, 0, thumb.width, thumb.height)
+                                    ProMath.computeSharpness(px, thumb.width, thumb.height)
+                                } else 0f
+                                synchronized(burstFrames) {
+                                    burstFrames.add(BurstFrame(f, rot, mirror && prefs.mirrorFront, sharp, thumb))
+                                }
+                                runOnUiThread {
+                                    shutterAudio.playShutter(prefs.shutterSound)
+                                    burstBadge.text = getString(R.string.burst_count, idx)
+                                }
+                            } finally {
+                                burstInFlight.set(false)
+                            }
+                        },
+                        onError = {
+                            burstInFlight.set(false)
+                        }
+                    )
+                }
+                mainHandler.postDelayed(this, 140L)
+            }
+        }
+        burstRunnable = tick
+        mainHandler.post(tick)
+    }
+
+    private fun stopBurstCapture(showReview: Boolean) {
+        if (!burstActive.getAndSet(false)) return
+        burstRunnable?.let { mainHandler.removeCallbacks(it) }
+        burstRunnable = null
+        burstBadge.visibility = View.GONE
+
+        mainHandler.postDelayed({
+            val snapshot = synchronized(burstFrames) { burstFrames.toList() }
+            if (showReview && snapshot.isNotEmpty()) {
+                showBurstReviewDialog(snapshot)
+            } else {
+                cleanupBurstFiles()
+            }
+        }, 250L)
+    }
+
+    private fun cleanupBurstFiles() {
+        burstDir?.deleteRecursively()
+        burstDir = null
+        synchronized(burstFrames) { burstFrames.clear() }
+    }
+
+    private fun showBurstReviewDialog(frames: List<BurstFrame>) {
+        val bestIdx = frames.indices.maxByOrNull { frames[it].sharpness } ?: 0
+        var selectedIdx = bestIdx
+        val dp = resources.displayMetrics.density
+        val previewImg = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Color.BLACK)
+            layoutParams = LinearLayout.LayoutParams(-1, (220 * dp).toInt()).apply { bottomMargin = (10 * dp).toInt() }
+            frames[bestIdx].thumb?.let { setImageBitmap(it) }
+        }
+        val strip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val thumbViews = mutableListOf<FrameLayout>()
+
+        fun refreshBorders() {
+            thumbViews.forEachIndexed { i, box ->
+                box.background = GradientDrawable().apply {
+                    setStroke((3 * dp).toInt(), if (i == selectedIdx) 0xFF0E6B4E.toInt() else Color.TRANSPARENT)
+                    cornerRadius = 8 * dp
+                }
+            }
+        }
+
+        frames.forEachIndexed { idx, frame ->
+            val box = FrameLayout(this).apply {
+                setPadding((3 * dp).toInt(), (3 * dp).toInt(), (3 * dp).toInt(), (3 * dp).toInt())
+                layoutParams = LinearLayout.LayoutParams((68 * dp).toInt(), (68 * dp).toInt()).apply { marginEnd = (6 * dp).toInt() }
+                setOnClickListener {
+                    selectedIdx = idx
+                    frame.thumb?.let { previewImg.setImageBitmap(it) }
+                    refreshBorders()
+                }
+            }
+            val iv = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                frame.thumb?.let { setImageBitmap(it) }
+            }
+            box.addView(iv, FrameLayout.LayoutParams(-1, -1))
+            if (idx == bestIdx) {
+                val badge = TextView(this).apply {
+                    text = getString(R.string.burst_best_badge)
+                    textSize = 9.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    setBackgroundColor(0xCC0E6B4E.toInt())
+                    setPadding((4 * dp).toInt(), (1 * dp).toInt(), (4 * dp).toInt(), (1 * dp).toInt())
+                }
+                box.addView(badge, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+            }
+            thumbViews.add(box)
+            strip.addView(box)
+        }
+        refreshBorders()
+
+        val rootView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), (6 * dp).toInt())
+            addView(previewImg)
+            addView(HorizontalScrollView(this@MainActivity).apply { addView(strip) })
+        }
+
+        val loc = if (prefs.saveLocation && !prefs.stripMetadata) getLastKnownLocation() else null
+        fun saveFrames(toSave: List<BurstFrame>) {
+            Thread {
+                var lastUri: Uri? = null
+                for (f in toSave) {
+                    val bytes = try { f.file.readBytes() } catch (_: Exception) { continue }
+                    val u = HdEnhancer.enhanceAndSave(
+                        context = this,
+                        jpegBytes = bytes,
+                        rotationDegrees = f.rot,
+                        mirrorHorizontal = f.mirror,
+                        folder = prefs.saveFolder,
+                        location = loc,
+                        stripMetadata = prefs.stripMetadata,
+                        cropToSquare = prefs.aspectRatio == PhotoAspectRatio.RATIO_1_1,
+                        applyEnhancement = prefs.photoMode != PhotoQualityMode.FAST
+                    )
+                    if (u != null) lastUri = u
+                }
+                runOnUiThread {
+                    cleanupBurstFiles()
+                    if (lastUri != null) {
+                        updateThumbnailFromUri(lastUri, false)
+                        Toast.makeText(this, getString(R.string.saved_photo), Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }.start()
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle(R.string.burst_review_title)
+            .setView(rootView)
+            .setPositiveButton(R.string.burst_keep_best) { _, _ ->
+                saveFrames(listOf(frames[selectedIdx]))
+            }
+            .setNeutralButton(R.string.burst_keep_all) { _, _ ->
+                saveFrames(frames)
+            }
+            .setNegativeButton(R.string.burst_discard) { _, _ ->
+                cleanupBurstFiles()
+            }
+            .setOnCancelListener { cleanupBurstFiles() }
+            .show()
+    }
+
+    private class MicMeterView(context: android.content.Context) : View(context) {
+        private var level = 0f
+        private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+
+        fun setAmplitude(amplitude: Double) {
+            val norm = (amplitude / 12000.0).toFloat().coerceIn(0f, 1f)
+            level = level * 0.4f + norm * 0.6f
+            postInvalidateOnAnimation()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            val bars = 5
+            val gap = w * 0.1f
+            val barW = (w - gap * (bars - 1)) / bars
+            val multipliers = floatArrayOf(0.55f, 0.85f, 1.0f, 0.75f, 0.5f)
+            for (i in 0 until bars) {
+                val barH = (h * (0.22f + level * 0.78f * multipliers[i])).coerceIn(h * 0.2f, h)
+                val left = i * (barW + gap)
+                val top = (h - barH) / 2f
+                canvas.drawRoundRect(left, top, left + barW, top + barH, barW / 2f, barW / 2f, barPaint)
+            }
+        }
     }
 }

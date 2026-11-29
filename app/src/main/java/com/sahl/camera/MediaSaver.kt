@@ -4,6 +4,7 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
+import android.location.Location
 import android.media.MediaActionSound
 import android.net.Uri
 import android.os.Build
@@ -11,6 +12,8 @@ import android.provider.MediaStore
 import android.util.Size
 import androidx.camera.core.ImageCapture
 import androidx.camera.video.MediaStoreOutputOptions
+import androidx.exifinterface.media.ExifInterface
+import java.io.ByteArrayInputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -134,5 +137,89 @@ object MediaSaver {
             try { sound?.release() } catch (_: Exception) { }
             sound = null
         }
+    }
+}
+
+object ExifHelper {
+    private val PRESERVED_TAGS = arrayOf(
+        ExifInterface.TAG_DATETIME,
+        ExifInterface.TAG_DATETIME_ORIGINAL,
+        ExifInterface.TAG_DATETIME_DIGITIZED,
+        ExifInterface.TAG_SUBSEC_TIME,
+        ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,
+        ExifInterface.TAG_SUBSEC_TIME_DIGITIZED,
+        ExifInterface.TAG_MAKE,
+        ExifInterface.TAG_MODEL,
+        ExifInterface.TAG_LENS_MAKE,
+        ExifInterface.TAG_LENS_MODEL,
+        ExifInterface.TAG_LENS_SPECIFICATION,
+        ExifInterface.TAG_EXPOSURE_TIME,
+        ExifInterface.TAG_F_NUMBER,
+        ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
+        ExifInterface.TAG_FOCAL_LENGTH,
+        ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
+        ExifInterface.TAG_WHITE_BALANCE,
+        ExifInterface.TAG_FLASH,
+        ExifInterface.TAG_METERING_MODE,
+        ExifInterface.TAG_EXPOSURE_BIAS_VALUE,
+        ExifInterface.TAG_EXPOSURE_PROGRAM
+    )
+
+    private val STRIP_TAGS = PRESERVED_TAGS + arrayOf(
+        ExifInterface.TAG_SOFTWARE,
+        ExifInterface.TAG_USER_COMMENT,
+        ExifInterface.TAG_IMAGE_DESCRIPTION,
+        ExifInterface.TAG_ARTIST,
+        ExifInterface.TAG_COPYRIGHT,
+        ExifInterface.TAG_GPS_LATITUDE,
+        ExifInterface.TAG_GPS_LATITUDE_REF,
+        ExifInterface.TAG_GPS_LONGITUDE,
+        ExifInterface.TAG_GPS_LONGITUDE_REF,
+        ExifInterface.TAG_GPS_ALTITUDE,
+        ExifInterface.TAG_GPS_ALTITUDE_REF,
+        ExifInterface.TAG_GPS_TIMESTAMP,
+        ExifInterface.TAG_GPS_DATESTAMP,
+        ExifInterface.TAG_GPS_PROCESSING_METHOD
+    )
+
+    fun copyExifToUri(
+        context: Context,
+        sourceJpegBytes: ByteArray,
+        destUri: Uri,
+        location: Location?,
+        stripMetadata: Boolean
+    ) {
+        if (stripMetadata) return
+        try {
+            val src = ExifInterface(ByteArrayInputStream(sourceJpegBytes))
+            context.contentResolver.openFileDescriptor(destUri, "rw")?.use { pfd ->
+                val dst = ExifInterface(pfd.fileDescriptor)
+                for (tag in PRESERVED_TAGS) {
+                    val v = src.getAttribute(tag)
+                    if (v != null) dst.setAttribute(tag, v)
+                }
+                dst.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                if (location != null) {
+                    dst.setGpsInfo(location)
+                }
+                dst.saveAttributes()
+            }
+        } catch (_: Exception) { }
+    }
+
+    fun stripExifFromUri(context: Context, uri: Uri) {
+        try {
+            context.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                val exif = ExifInterface(pfd.fileDescriptor)
+                val orientation = exif.getAttribute(ExifInterface.TAG_ORIENTATION)
+                for (tag in STRIP_TAGS) {
+                    exif.setAttribute(tag, null)
+                }
+                if (orientation != null) {
+                    exif.setAttribute(ExifInterface.TAG_ORIENTATION, orientation)
+                }
+                exif.saveAttributes()
+            }
+        } catch (_: Exception) { }
     }
 }
