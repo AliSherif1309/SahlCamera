@@ -131,4 +131,23 @@ class CameraLogicTest {
         assertEquals("WPA3", wifi.wifiSecurity)
         assertTrue(wifi.wifiHidden)
     }
+
+    @Test
+    fun concurrentFilenameFormattingIsThreadSafe() {
+        val results = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val threads = (1..8).map { idx ->
+            Thread {
+                for (i in 0 until 50) {
+                    val d = Date(1700000000000L + idx * 1000L + i)
+                    val name = MediaSaver.buildPhotoFilename(d)
+                    results.add(name)
+                    assertTrue(name.startsWith("IMG_"))
+                    assertEquals(23, name.length)
+                }
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join() }
+        assertEquals(400, results.size)
+    }
 }
