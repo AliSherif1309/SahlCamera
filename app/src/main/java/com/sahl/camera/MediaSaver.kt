@@ -14,15 +14,17 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.video.MediaStoreOutputOptions
 import androidx.exifinterface.media.ExifInterface
 import java.io.ByteArrayInputStream
-import java.text.SimpleDateFormat
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Date
 import java.util.Locale
 
 object MediaSaver {
-    private val fileDateFormat = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US)
+    private val fileDateFormatter = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss_SSS", Locale.US)
+        .withZone(ZoneId.systemDefault())
 
-    fun buildPhotoFilename(now: Date = Date()): String = "IMG_${fileDateFormat.format(now)}"
-    fun buildVideoFilename(now: Date = Date()): String = "VID_${fileDateFormat.format(now)}"
+    fun buildPhotoFilename(now: Date = Date()): String = "IMG_${fileDateFormatter.format(now.toInstant())}"
+    fun buildVideoFilename(now: Date = Date()): String = "VID_${fileDateFormatter.format(now.toInstant())}"
 
     fun createImageOutputOptions(
         context: Context,

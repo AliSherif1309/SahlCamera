@@ -30,6 +30,7 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.extensions.ExtensionMode
 import androidx.camera.extensions.ExtensionsManager
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FileDescriptorOutputOptions
 import androidx.camera.video.Quality
 import androidx.camera.video.QualitySelector
 import androidx.camera.video.Recorder
@@ -732,27 +733,33 @@ class CameraEngine(
             isReversedHorizontal = (lensFacing == CameraSelector.LENS_FACING_FRONT) && mirrorFront
         }
         val outputOptions = ImageCapture.OutputFileOptions.Builder(os).setMetadata(metadata).build()
-        ic.takePicture(
-            outputOptions,
-            mainExecutor,
-            object : ImageCapture.OnImageSavedCallback {
-                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                    try { os.close() } catch (_: Exception) { }
-                    onSaved(outputUri)
-                }
+        try {
+            ic.takePicture(
+                outputOptions,
+                mainExecutor,
+                object : ImageCapture.OnImageSavedCallback {
+                    override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                        try { os.close() } catch (_: Exception) { }
+                        onSaved(outputUri)
+                    }
 
-                override fun onError(exception: ImageCaptureException) {
-                    try { os.close() } catch (_: Exception) { }
-                    onFailed(exception.message ?: "Capture error")
+                    override fun onError(exception: ImageCaptureException) {
+                        try { os.close() } catch (_: Exception) { }
+                        onFailed(exception.message ?: "Capture error")
+                    }
                 }
-            }
-        )
+            )
+        } catch (e: Exception) {
+            try { os.close() } catch (_: Exception) { }
+            onFailed(e.message ?: "Capture error")
+        }
     }
 
     @SuppressLint("MissingPermission")
     fun startOrStopRecording(
         folder: SaveFolder,
         withAudio: Boolean,
+        externalOutputUri: Uri? = null,
         onVideoSaved: (Uri) -> Unit,
         onFailed: (String) -> Unit
     ) {
@@ -763,28 +770,51 @@ class CameraEngine(
             return
         }
         val vc = videoCapture ?: return
-        val outputOptions = MediaSaver.createVideoOutputOptions(context, folder)
-        var pending = vc.output.prepareRecording(context, outputOptions)
+        var externalPfd: android.os.ParcelFileDescriptor? = null
+        var pending = if (externalOutputUri != null) {
+            externalPfd = try {
+                context.contentResolver.openFileDescriptor(externalOutputUri, "w")
+            } catch (e: Exception) {
+                onFailed(e.message ?: "Cannot open output URI")
+                return
+            }
+            if (externalPfd == null) {
+                onFailed("Cannot open output URI")
+                return
+            }
+            val fdOptions = FileDescriptorOutputOptions.Builder(externalPfd).build()
+            vc.output.prepareRecording(context, fdOptions)
+        } else {
+            val outputOptions = MediaSaver.createVideoOutputOptions(context, folder)
+            vc.output.prepareRecording(context, outputOptions)
+        }
         if (withAudio) {
             pending = pending.withAudioEnabled()
         }
-        activeRecording = pending.start(mainExecutor) { event ->
-            val amp = event.recordingStats.audioStats.audioAmplitude
-            when (event) {
-                is VideoRecordEvent.Start -> onRecordingStateChanged?.invoke(true, false, 0L, amp)
-                is VideoRecordEvent.Pause -> onRecordingStateChanged?.invoke(true, true, TimeUnit.NANOSECONDS.toSeconds(event.recordingStats.recordedDurationNanos), amp)
-                is VideoRecordEvent.Resume -> onRecordingStateChanged?.invoke(true, false, TimeUnit.NANOSECONDS.toSeconds(event.recordingStats.recordedDurationNanos), amp)
-                is VideoRecordEvent.Status -> onRecordingStateChanged?.invoke(true, false, TimeUnit.NANOSECONDS.toSeconds(event.recordingStats.recordedDurationNanos), amp)
-                is VideoRecordEvent.Finalize -> {
-                    activeRecording = null
-                    onRecordingStateChanged?.invoke(false, false, 0L, 0.0)
-                    if (event.hasError()) {
-                        onFailed("Video error: ${event.error}")
-                    } else {
-                        onVideoSaved(event.outputResults.outputUri)
+        try {
+            activeRecording = pending.start(mainExecutor) { event ->
+                val amp = event.recordingStats.audioStats.audioAmplitude
+                when (event) {
+                    is VideoRecordEvent.Start -> onRecordingStateChanged?.invoke(true, false, 0L, amp)
+                    is VideoRecordEvent.Pause -> onRecordingStateChanged?.invoke(true, true, TimeUnit.NANOSECONDS.toSeconds(event.recordingStats.recordedDurationNanos), amp)
+                    is VideoRecordEvent.Resume -> onRecordingStateChanged?.invoke(true, false, TimeUnit.NANOSECONDS.toSeconds(event.recordingStats.recordedDurationNanos), amp)
+                    is VideoRecordEvent.Status -> onRecordingStateChanged?.invoke(true, false, TimeUnit.NANOSECONDS.toSeconds(event.recordingStats.recordedDurationNanos), amp)
+                    is VideoRecordEvent.Finalize -> {
+                        activeRecording = null
+                        try { externalPfd?.close() } catch (_: Exception) { }
+                        externalPfd = null
+                        onRecordingStateChanged?.invoke(false, false, 0L, 0.0)
+                        if (event.hasError()) {
+                            onFailed("Video error: ${event.error}")
+                        } else {
+                            onVideoSaved(externalOutputUri ?: event.outputResults.outputUri)
+                        }
                     }
                 }
             }
+        } catch (e: Exception) {
+            try { externalPfd?.close() } catch (_: Exception) { }
+            onFailed(e.message ?: "Recording failed")
         }
     }
 

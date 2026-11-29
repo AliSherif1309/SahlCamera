@@ -1228,12 +1228,14 @@ class MainActivity : ComponentActivity() {
             if (!isRecording) shutterAudio.playVideoStart(prefs.shutterSound)
             else shutterAudio.playVideoStop(prefs.shutterSound)
 
+            val videoOutUri = if (isExternalVideoIntent) externalOutputUri else null
             cameraEngine.startOrStopRecording(
                 folder = prefs.saveFolder,
                 withAudio = hasAudioPermission(),
+                externalOutputUri = videoOutUri,
                 onVideoSaved = { uri ->
                     if (isExternalVideoIntent) {
-                        setResult(RESULT_OK, Intent().setData(uri))
+                        setResult(RESULT_OK, Intent().setData(videoOutUri ?: uri))
                         finish()
                     } else {
                         updateThumbnailFromUri(uri, true)
