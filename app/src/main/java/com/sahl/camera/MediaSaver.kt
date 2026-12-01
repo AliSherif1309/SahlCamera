@@ -20,8 +20,24 @@ import java.util.Date
 import java.util.Locale
 
 object MediaSaver {
+    const val ACTION_MEDIA_SAVED = "com.sahl.action.MEDIA_SAVED"
+
     private val fileDateFormatter = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss_SSS", Locale.US)
         .withZone(ZoneId.systemDefault())
+
+    fun notifyGallery(context: Context, uri: Uri, isVideo: Boolean) {
+        try {
+            context.contentResolver.notifyChange(uri, null)
+        } catch (_: Exception) { }
+        try {
+            val intent = android.content.Intent(ACTION_MEDIA_SAVED).apply {
+                setPackage("com.sahl.gallery")
+                putExtra("uri", uri.toString())
+                putExtra("is_video", isVideo)
+            }
+            context.sendBroadcast(intent, "com.sahl.permission.UNION")
+        } catch (_: Exception) { }
+    }
 
     fun buildPhotoFilename(now: Date = Date()): String = "IMG_${fileDateFormatter.format(now.toInstant())}"
     fun buildVideoFilename(now: Date = Date()): String = "VID_${fileDateFormatter.format(now.toInstant())}"
@@ -34,6 +50,7 @@ object MediaSaver {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, buildPhotoFilename())
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.DATE_TAKEN, System.currentTimeMillis())
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Images.Media.RELATIVE_PATH, folder.relativePath)
             }
@@ -49,6 +66,7 @@ object MediaSaver {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, buildVideoFilename())
             put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.DATE_TAKEN, System.currentTimeMillis())
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Video.Media.RELATIVE_PATH, folder.relativePath)
             }

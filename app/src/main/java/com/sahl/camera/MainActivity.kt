@@ -128,6 +128,8 @@ class MainActivity : ComponentActivity() {
     private var isPaused = false
     private var lastMediaUri: Uri? = null
     private var lastMediaIsVideo = false
+    private var pendingPhotoSaves = 0
+    private var openGalleryWhenSaved = false
     private var countDownTimer: CountDownTimer? = null
 
     private var isExternalImageIntent = false
@@ -1326,12 +1328,17 @@ class MainActivity : ComponentActivity() {
         }
 
         val loc = if (prefs.saveLocation && !prefs.stripMetadata) getLastKnownLocation() else null
+        if (!isExternalImageIntent) {
+            pendingPhotoSaves++
+            openGalleryWhenSaved = false
+        }
         val onSaved: (Uri) -> Unit = { uri ->
             onDone()
             if (isExternalImageIntent) {
                 setResult(RESULT_OK, Intent().setData(uri))
                 finish()
             } else {
+                pendingPhotoSaves = (pendingPhotoSaves - 1).coerceAtLeast(0)
                 lastMediaUri = uri
                 lastMediaIsVideo = false
                 if (prefs.photoMode == PhotoQualityMode.FAST && prefs.aspectRatio != PhotoAspectRatio.RATIO_1_1) {
@@ -1339,10 +1346,18 @@ class MainActivity : ComponentActivity() {
                 } else if (proState.enabled && proState.captureRaw) {
                     updateThumbnailFromUri(uri, false)
                 }
+                if (openGalleryWhenSaved && pendingPhotoSaves == 0) {
+                    openGalleryWhenSaved = false
+                    openLastMedia()
+                }
             }
         }
         val onFailed: (String) -> Unit = { msg ->
             onDone()
+            if (!isExternalImageIntent) {
+                pendingPhotoSaves = (pendingPhotoSaves - 1).coerceAtLeast(0)
+                if (pendingPhotoSaves == 0) openGalleryWhenSaved = false
+            }
             Toast.makeText(this, "${getString(R.string.capture_failed)}: $msg", Toast.LENGTH_SHORT).show()
         }
 
@@ -1411,6 +1426,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openLastMedia() {
+        if (pendingPhotoSaves > 0) {
+            openGalleryWhenSaved = true
+            return
+        }
         val uri = lastMediaUri ?: return
         val mime = if (lastMediaIsVideo) "video/*" else "image/*"
         val sahlIntent = Intent(Intent.ACTION_VIEW).apply {

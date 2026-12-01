@@ -11,6 +11,8 @@ import android.os.Build
 import android.provider.MediaStore
 import androidx.camera.core.ImageProxy
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import kotlin.math.pow
 
 /**
@@ -20,6 +22,8 @@ import kotlin.math.pow
  *  2. Applies a gentle S-curve + subtle 3x3 clarity/sharpening pass for crisp detail.
  */
 object HdEnhancer {
+    private val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+    private val enhancePool = Executors.newFixedThreadPool(workerCount)
 
     fun extractBytesAndClose(image: ImageProxy): Pair<ByteArray, Int> {
         val buffer: ByteBuffer = image.planes[0].buffer
@@ -71,45 +75,124 @@ object HdEnhancer {
             (blended * 255f).toInt().coerceIn(0, 255)
         }
 
-        // Apply tone curve in-place first
-        for (i in 0 until count) {
-            val c = pixels[i]
-            val r = toneLut[(c ushr 16) and 0xFF]
-            val g = toneLut[(c ushr 8) and 0xFF]
-            val b = toneLut[c and 0xFF]
-            pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-        }
-
-        // 3. Subtle 3x3 unsharp-mask clarity on interior pixels (amount = 0.22)
-        if (width < 3 || height < 3) return pixels
-        val out = pixels.copyOf()
-        for (y in 1 until height - 1) {
-            val row = y * width
-            val prevRow = row - width
-            val nextRow = row + width
-            for (x in 1 until width - 1) {
-                val i = row + x
+        // Apply tone curve in-place first (parallelized for large frames)
+        if (count >= 250_000 && height >= workerCount) {
+            val latch = CountDownLatch(workerCount)
+            val rowsPerWorker = (height + workerCount - 1) / workerCount
+            for (w in 0 until workerCount) {
+                val startY = w * rowsPerWorker
+                val endY = minOf(startY + rowsPerWorker, height)
+                if (startY >= endY) {
+                    latch.countDown()
+                    continue
+                }
+                enhancePool.execute {
+                    try {
+                        val startIdx = startY * width
+                        val endIdx = endY * width
+                        for (i in startIdx until endIdx) {
+                            val c = pixels[i]
+                            val r = toneLut[(c ushr 16) and 0xFF]
+                            val g = toneLut[(c ushr 8) and 0xFF]
+                            val b = toneLut[c and 0xFF]
+                            pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        }
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+            }
+            latch.await()
+        } else {
+            for (i in 0 until count) {
                 val c = pixels[i]
-                val r = (c ushr 16) and 0xFF
-                val g = (c ushr 8) and 0xFF
-                val b = c and 0xFF
-
-                val up = pixels[prevRow + x]
-                val dn = pixels[nextRow + x]
-                val lf = pixels[i - 1]
-                val rt = pixels[i + 1]
-
-                val avgR = (((up ushr 16) and 0xFF) + ((dn ushr 16) and 0xFF) + ((lf ushr 16) and 0xFF) + ((rt ushr 16) and 0xFF)) ushr 2
-                val avgG = (((up ushr 8) and 0xFF) + ((dn ushr 8) and 0xFF) + ((lf ushr 8) and 0xFF) + ((rt ushr 8) and 0xFF)) ushr 2
-                val avgB = ((up and 0xFF) + (dn and 0xFF) + (lf and 0xFF) + (rt and 0xFF)) ushr 2
-
-                val nr = (r + ((r - avgR) * 22 / 100)).coerceIn(0, 255)
-                val ng = (g + ((g - avgG) * 22 / 100)).coerceIn(0, 255)
-                val nb = (b + ((b - avgB) * 22 / 100)).coerceIn(0, 255)
-                out[i] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                val r = toneLut[(c ushr 16) and 0xFF]
+                val g = toneLut[(c ushr 8) and 0xFF]
+                val b = toneLut[c and 0xFF]
+                pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
             }
         }
-        return out
+
+        // 3. Subtle 3x3 unsharp-mask clarity on interior pixels (amount = 0.22), in-place with rolling row buffers
+        if (width < 3 || height < 3) return pixels
+        fun sharpenStripe(startY: Int, endY: Int, initPrev: IntArray, afterLast: IntArray) {
+            var prevRow = initPrev
+            var currRow = pixels.copyOfRange(startY * width, (startY + 1) * width)
+            for (y in startY until endY) {
+                val rowOffset = y * width
+                for (x in 1 until width - 1) {
+                    val c = currRow[x]
+                    val r = (c ushr 16) and 0xFF
+                    val g = (c ushr 8) and 0xFF
+                    val b = c and 0xFF
+
+                    val up = prevRow[x]
+                    val dn = if (y == endY - 1) afterLast[x] else pixels[(y + 1) * width + x]
+                    val lf = currRow[x - 1]
+                    val rt = currRow[x + 1]
+
+                    val avgR = (((up ushr 16) and 0xFF) + ((dn ushr 16) and 0xFF) + ((lf ushr 16) and 0xFF) + ((rt ushr 16) and 0xFF)) ushr 2
+                    val avgG = (((up ushr 8) and 0xFF) + ((dn ushr 8) and 0xFF) + ((lf ushr 8) and 0xFF) + ((rt ushr 8) and 0xFF)) ushr 2
+                    val avgB = ((up and 0xFF) + (dn and 0xFF) + (lf and 0xFF) + (rt and 0xFF)) ushr 2
+
+                    val nr = (r + ((r - avgR) * 22 / 100)).coerceIn(0, 255)
+                    val ng = (g + ((g - avgG) * 22 / 100)).coerceIn(0, 255)
+                    val nb = (b + ((b - avgB) * 22 / 100)).coerceIn(0, 255)
+                    pixels[rowOffset + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+                }
+                if (y + 1 < endY) {
+                    val tmp = prevRow
+                    prevRow = currRow
+                    currRow = tmp
+                    System.arraycopy(pixels, (y + 1) * width, currRow, 0, width)
+                }
+            }
+        }
+
+        val interiorRows = height - 2
+        val numStripes = if (count >= 250_000) minOf(workerCount, interiorRows).coerceAtLeast(1) else 1
+        if (numStripes == 1) {
+            sharpenStripe(
+                1,
+                height - 1,
+                pixels.copyOfRange(0, width),
+                pixels.copyOfRange((height - 1) * width, height * width)
+            )
+        } else {
+            val rowsPerStripe = (interiorRows + numStripes - 1) / numStripes
+            val starts = IntArray(numStripes)
+            val ends = IntArray(numStripes)
+            val prevSnapshots = arrayOfNulls<IntArray>(numStripes)
+            val afterSnapshots = arrayOfNulls<IntArray>(numStripes)
+            var actualStripes = 0
+            for (s in 0 until numStripes) {
+                val startY = 1 + s * rowsPerStripe
+                val endY = minOf(startY + rowsPerStripe, height - 1)
+                if (startY < endY) {
+                    starts[actualStripes] = startY
+                    ends[actualStripes] = endY
+                    prevSnapshots[actualStripes] = pixels.copyOfRange((startY - 1) * width, startY * width)
+                    afterSnapshots[actualStripes] = pixels.copyOfRange(endY * width, (endY + 1) * width)
+                    actualStripes++
+                }
+            }
+            val latch = CountDownLatch(actualStripes)
+            for (s in 0 until actualStripes) {
+                val startY = starts[s]
+                val endY = ends[s]
+                val initPrev = prevSnapshots[s]!!
+                val afterLast = afterSnapshots[s]!!
+                enhancePool.execute {
+                    try {
+                        sharpenStripe(startY, endY, initPrev, afterLast)
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+            }
+            latch.await()
+        }
+        return pixels
     }
 
     fun decodeQuickThumbnail(
@@ -146,14 +229,18 @@ object HdEnhancer {
         while (total / (sample * sample) > 16_000_000L) {
             sample *= 2
         }
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inMutable = true
+        }
         val decoded = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts) ?: return null
 
         val oriented = if (rotationDegrees != 0 || mirrorHorizontal) {
             val m = Matrix()
             if (rotationDegrees != 0) m.postRotate(rotationDegrees.toFloat())
             if (mirrorHorizontal) m.postScale(-1f, 1f)
-            Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true).also {
+            val filter = (rotationDegrees % 90 != 0)
+            Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, filter).also {
                 if (it !== decoded) decoded.recycle()
             }
         } else {
@@ -176,9 +263,14 @@ object HdEnhancer {
             val h = squared.height
             val pixels = IntArray(w * h)
             squared.getPixels(pixels, 0, w, 0, 0, w, h)
-            squared.recycle()
             val enhanced = enhancePixels(pixels, w, h)
-            Bitmap.createBitmap(enhanced, w, h, Bitmap.Config.ARGB_8888)
+            if (squared.isMutable) {
+                squared.setPixels(enhanced, 0, w, 0, 0, w, h)
+                squared
+            } else {
+                squared.recycle()
+                Bitmap.createBitmap(enhanced, w, h, Bitmap.Config.ARGB_8888)
+            }
         } else {
             squared
         }
@@ -206,6 +298,7 @@ object HdEnhancer {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, MediaSaver.buildPhotoFilename())
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.DATE_TAKEN, System.currentTimeMillis())
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Images.Media.RELATIVE_PATH, folder.relativePath)
                 put(MediaStore.Images.Media.IS_PENDING, 1)
@@ -224,6 +317,7 @@ object HdEnhancer {
                 val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
                 cr.update(uri, done, null, null)
             }
+            MediaSaver.notifyGallery(context, uri, isVideo = false)
             uri
         } catch (_: Exception) {
             try { cr.delete(uri, null, null) } catch (_: Exception) { }
