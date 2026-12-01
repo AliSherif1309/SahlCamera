@@ -295,10 +295,11 @@ object HdEnhancer {
         location: Location? = null,
         stripMetadata: Boolean = false
     ): Uri? {
+        val captureTimeMs = System.currentTimeMillis()
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, MediaSaver.buildPhotoFilename())
+            put(MediaStore.MediaColumns.DISPLAY_NAME, MediaSaver.buildPhotoFilename(java.util.Date(captureTimeMs)))
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.DATE_TAKEN, System.currentTimeMillis())
+            put(MediaStore.Images.Media.DATE_TAKEN, captureTimeMs)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Images.Media.RELATIVE_PATH, folder.relativePath)
                 put(MediaStore.Images.Media.IS_PENDING, 1)
@@ -311,10 +312,20 @@ object HdEnhancer {
                 bmp.compress(Bitmap.CompressFormat.JPEG, 95, os)
             }
             if (sourceJpegBytes != null) {
-                ExifHelper.copyExifToUri(context, sourceJpegBytes, uri, location, stripMetadata)
+                ExifHelper.copyExifToUri(
+                    context,
+                    sourceJpegBytes,
+                    uri,
+                    location,
+                    stripMetadata,
+                    captureTimeMs = captureTimeMs
+                )
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                val done = ContentValues().apply {
+                    put(MediaStore.Images.Media.IS_PENDING, 0)
+                    put(MediaStore.Images.Media.DATE_TAKEN, captureTimeMs)
+                }
                 cr.update(uri, done, null, null)
             }
             MediaSaver.notifyGallery(context, uri, isVideo = false)

@@ -175,4 +175,21 @@ class CameraLogicTest {
         val enhanced2 = HdEnhancer.enhancePixels(expectedInput, w, h)
         assertTrue(enhanced.contentEquals(enhanced2))
     }
+
+    @Test
+    fun exifHelperFormatsLocalWallClockAndExplicitOffset() {
+        // 2026-12-01T21:13:05.042Z is 2026-12-02 00:13:05.042 in Asia/Qatar (UTC+3)
+        val epochMs = java.time.Instant.parse("2026-12-01T21:13:05.042Z").toEpochMilli()
+        val qatar = java.time.ZoneId.of("Asia/Qatar")
+        assertEquals("2026:12:02 00:13:05", ExifHelper.formatExifDateTime(epochMs, qatar))
+        assertEquals("042", ExifHelper.formatExifSubSec(epochMs))
+        assertEquals("+03:00", ExifHelper.formatExifOffset(epochMs, qatar))
+
+        // EXIF 2.31 requires "+00:00", never "Z"
+        assertEquals("+00:00", ExifHelper.formatExifOffset(epochMs, java.time.ZoneId.of("UTC")))
+
+        // Negative offset in winter
+        val ny = java.time.ZoneId.of("America/New_York")
+        assertEquals("-05:00", ExifHelper.formatExifOffset(epochMs, ny))
+    }
 }

@@ -14,6 +14,7 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.video.MediaStoreOutputOptions
 import androidx.exifinterface.media.ExifInterface
 import java.io.ByteArrayInputStream
+import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Date
@@ -45,12 +46,13 @@ object MediaSaver {
     fun createImageOutputOptions(
         context: Context,
         folder: SaveFolder,
-        metadata: ImageCapture.Metadata
+        metadata: ImageCapture.Metadata,
+        captureTimeMs: Long = System.currentTimeMillis()
     ): ImageCapture.OutputFileOptions {
         val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, buildPhotoFilename())
+            put(MediaStore.MediaColumns.DISPLAY_NAME, buildPhotoFilename(Date(captureTimeMs)))
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.DATE_TAKEN, System.currentTimeMillis())
+            put(MediaStore.Images.Media.DATE_TAKEN, captureTimeMs)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Images.Media.RELATIVE_PATH, folder.relativePath)
             }
@@ -161,10 +163,16 @@ object MediaSaver {
 }
 
 object ExifHelper {
+    private val exifDateFormatter = DateTimeFormatter.ofPattern("yyyy:MM:dd HH:mm:ss", Locale.US)
+    private val exifOffsetFormatter = DateTimeFormatter.ofPattern("xxx", Locale.US)
+
     private val PRESERVED_TAGS = arrayOf(
         ExifInterface.TAG_DATETIME,
         ExifInterface.TAG_DATETIME_ORIGINAL,
         ExifInterface.TAG_DATETIME_DIGITIZED,
+        ExifInterface.TAG_OFFSET_TIME,
+        ExifInterface.TAG_OFFSET_TIME_ORIGINAL,
+        ExifInterface.TAG_OFFSET_TIME_DIGITIZED,
         ExifInterface.TAG_SUBSEC_TIME,
         ExifInterface.TAG_SUBSEC_TIME_ORIGINAL,
         ExifInterface.TAG_SUBSEC_TIME_DIGITIZED,
@@ -202,12 +210,37 @@ object ExifHelper {
         ExifInterface.TAG_GPS_PROCESSING_METHOD
     )
 
+    fun formatExifDateTime(epochMs: Long, zone: ZoneId = ZoneId.systemDefault()): String =
+        exifDateFormatter.withZone(zone).format(Instant.ofEpochMilli(epochMs))
+
+    fun formatExifSubSec(epochMs: Long): String =
+        String.format(Locale.US, "%03d", Math.floorMod(epochMs, 1000L))
+
+    fun formatExifOffset(epochMs: Long, zone: ZoneId = ZoneId.systemDefault()): String =
+        exifOffsetFormatter.withZone(zone).format(Instant.ofEpochMilli(epochMs))
+
+    fun applyCaptureTime(exif: ExifInterface, captureTimeMs: Long, zone: ZoneId = ZoneId.systemDefault()) {
+        val dt = formatExifDateTime(captureTimeMs, zone)
+        val sub = formatExifSubSec(captureTimeMs)
+        val offset = formatExifOffset(captureTimeMs, zone)
+        exif.setAttribute(ExifInterface.TAG_DATETIME, dt)
+        exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, dt)
+        exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, dt)
+        exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME, sub)
+        exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, sub)
+        exif.setAttribute(ExifInterface.TAG_SUBSEC_TIME_DIGITIZED, sub)
+        exif.setAttribute(ExifInterface.TAG_OFFSET_TIME, offset)
+        exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, offset)
+        exif.setAttribute(ExifInterface.TAG_OFFSET_TIME_DIGITIZED, offset)
+    }
+
     fun copyExifToUri(
         context: Context,
         sourceJpegBytes: ByteArray,
         destUri: Uri,
         location: Location?,
-        stripMetadata: Boolean
+        stripMetadata: Boolean,
+        captureTimeMs: Long = System.currentTimeMillis()
     ) {
         if (stripMetadata) return
         try {
@@ -218,12 +251,29 @@ object ExifHelper {
                     val v = src.getAttribute(tag)
                     if (v != null) dst.setAttribute(tag, v)
                 }
+                applyCaptureTime(dst, captureTimeMs)
                 dst.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
                 if (location != null) {
                     dst.setGpsInfo(location)
                 }
                 dst.saveAttributes()
             }
+        } catch (_: Exception) { }
+    }
+
+    fun stampCaptureTimeOnUri(context: Context, uri: Uri, captureTimeMs: Long) {
+        try {
+            context.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                val exif = ExifInterface(pfd.fileDescriptor)
+                applyCaptureTime(exif, captureTimeMs)
+                exif.saveAttributes()
+            }
+        } catch (_: Exception) { }
+        try {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DATE_TAKEN, captureTimeMs)
+            }
+            context.contentResolver.update(uri, values, null, null)
         } catch (_: Exception) { }
     }
 
