@@ -146,6 +146,7 @@ object RawCaptureHelper {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, "${MediaSaver.buildPhotoFilename()}.dng")
                 put(MediaStore.MediaColumns.MIME_TYPE, "image/x-adobe-dng")
+                put(MediaStore.Images.Media.DATE_TAKEN, System.currentTimeMillis())
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     put(MediaStore.Images.Media.RELATIVE_PATH, folder.relativePath)
                     put(MediaStore.Images.Media.IS_PENDING, 1)
@@ -172,6 +173,7 @@ object RawCaptureHelper {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     cr.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
                 }
+                MediaSaver.notifyGallery(context, uri, isVideo = false)
                 uri
             } catch (_: Exception) {
                 try { cr.delete(uri, null, null) } catch (_: Exception) { }

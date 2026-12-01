@@ -564,33 +564,33 @@ class CameraEngine(
         val mirror = (lensFacing == CameraSelector.LENS_FACING_FRONT) && mirrorFront
         if (enhanceHd || cropToSquare) {
             ic.takePicture(
-                mainExecutor,
+                captureExecutor,
                 object : ImageCapture.OnImageCapturedCallback() {
                     override fun onCaptureSuccess(image: ImageProxy) {
                         val (bytes, rot) = HdEnhancer.extractBytesAndClose(image)
-                        Thread {
-                            HdEnhancer.decodeQuickThumbnail(bytes, rot, mirror)?.let { quick ->
-                                mainExecutor.execute { onQuickThumbnail(quick) }
-                            }
-                            val uri = HdEnhancer.enhanceAndSave(
-                                context = context,
-                                jpegBytes = bytes,
-                                rotationDegrees = rot,
-                                mirrorHorizontal = mirror,
-                                folder = folder,
-                                location = effectiveLocation,
-                                stripMetadata = stripMetadata,
-                                cropToSquare = cropToSquare,
-                                applyEnhancement = enhanceHd
-                            )
-                            mainExecutor.execute {
-                                if (uri != null) onSaved(uri) else onFailed("Save failed")
-                            }
-                        }.start()
+                        HdEnhancer.decodeQuickThumbnail(bytes, rot, mirror)?.let { quick ->
+                            mainExecutor.execute { onQuickThumbnail(quick) }
+                        }
+                        val uri = HdEnhancer.enhanceAndSave(
+                            context = context,
+                            jpegBytes = bytes,
+                            rotationDegrees = rot,
+                            mirrorHorizontal = mirror,
+                            folder = folder,
+                            location = effectiveLocation,
+                            stripMetadata = stripMetadata,
+                            cropToSquare = cropToSquare,
+                            applyEnhancement = enhanceHd
+                        )
+                        mainExecutor.execute {
+                            if (uri != null) onSaved(uri) else onFailed("Save failed")
+                        }
                     }
 
                     override fun onError(exception: ImageCaptureException) {
-                        onFailed(exception.message ?: "Capture error")
+                        mainExecutor.execute {
+                            onFailed(exception.message ?: "Capture error")
+                        }
                     }
                 }
             )
@@ -610,11 +610,13 @@ class CameraEngine(
                     val uri = outputFileResults.savedUri
                     if (uri != null) {
                         if (stripMetadata) {
-                            Thread {
+                            captureExecutor.execute {
                                 ExifHelper.stripExifFromUri(context, uri)
+                                MediaSaver.notifyGallery(context, uri, isVideo = false)
                                 mainExecutor.execute { onSaved(uri) }
-                            }.start()
+                            }
                         } else {
+                            MediaSaver.notifyGallery(context, uri, isVideo = false)
                             onSaved(uri)
                         }
                     } else {
@@ -807,7 +809,11 @@ class CameraEngine(
                         if (event.hasError()) {
                             onFailed("Video error: ${event.error}")
                         } else {
-                            onVideoSaved(externalOutputUri ?: event.outputResults.outputUri)
+                            val savedUri = externalOutputUri ?: event.outputResults.outputUri
+                            if (externalOutputUri == null) {
+                                MediaSaver.notifyGallery(context, savedUri, isVideo = true)
+                            }
+                            onVideoSaved(savedUri)
                         }
                     }
                 }

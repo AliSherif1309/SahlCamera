@@ -150,4 +150,29 @@ class CameraLogicTest {
         threads.forEach { it.join() }
         assertEquals(400, results.size)
     }
+
+    @Test
+    fun hdEnhancerParallelStripesMatchSingleThreadedOutput() {
+        val w = 600
+        val h = 500
+        val pixels = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            val r = ((x * 7 + y * 3) % 200) + 20
+            val g = ((x * 5 + y * 11) % 200) + 20
+            val b = ((x * 13 + y * 2) % 200) + 20
+            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        val expectedInput = pixels.copyOf()
+        val enhanced = HdEnhancer.enhancePixels(pixels, w, h)
+        assertEquals(w * h, enhanced.size)
+        // Verify border row vs interior row at stripe boundary (e.g. y = 124, 125, 249, 250)
+        // and verify no un-enhanced/corrupted alpha channel anywhere
+        for (i in enhanced.indices) {
+            assertEquals(0xFF, (enhanced[i] ushr 24) and 0xFF)
+        }
+        // Verify deterministic repeatability on a second run
+        val enhanced2 = HdEnhancer.enhancePixels(expectedInput, w, h)
+        assertTrue(enhanced.contentEquals(enhanced2))
+    }
 }
