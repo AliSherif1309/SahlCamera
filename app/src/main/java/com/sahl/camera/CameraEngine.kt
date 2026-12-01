@@ -597,11 +597,12 @@ class CameraEngine(
             return
         }
 
+        val captureTimeMs = System.currentTimeMillis()
         val metadata = ImageCapture.Metadata().apply {
             isReversedHorizontal = mirror
             if (effectiveLocation != null) this.location = effectiveLocation
         }
-        val outputOptions = MediaSaver.createImageOutputOptions(context, folder, metadata)
+        val outputOptions = MediaSaver.createImageOutputOptions(context, folder, metadata, captureTimeMs)
         ic.takePicture(
             outputOptions,
             mainExecutor,
@@ -609,15 +610,14 @@ class CameraEngine(
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                     val uri = outputFileResults.savedUri
                     if (uri != null) {
-                        if (stripMetadata) {
-                            captureExecutor.execute {
+                        captureExecutor.execute {
+                            if (stripMetadata) {
                                 ExifHelper.stripExifFromUri(context, uri)
-                                MediaSaver.notifyGallery(context, uri, isVideo = false)
-                                mainExecutor.execute { onSaved(uri) }
+                            } else {
+                                ExifHelper.stampCaptureTimeOnUri(context, uri, captureTimeMs)
                             }
-                        } else {
                             MediaSaver.notifyGallery(context, uri, isVideo = false)
-                            onSaved(uri)
+                            mainExecutor.execute { onSaved(uri) }
                         }
                     } else {
                         onFailed("Empty URI")
