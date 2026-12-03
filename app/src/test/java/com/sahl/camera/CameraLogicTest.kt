@@ -192,4 +192,29 @@ class CameraLogicTest {
         val ny = java.time.ZoneId.of("America/New_York")
         assertEquals("-05:00", ExifHelper.formatExifOffset(epochMs, ny))
     }
+
+    @Test
+    fun compatFallbackMatchesCaptureSubmitFailuresOnly() {
+        assertTrue(CameraEngine.shouldFallbackToCompatCapture(ImageCapture.ERROR_CAPTURE_FAILED, "anything"))
+        assertTrue(CameraEngine.shouldFallbackToCompatCapture(ImageCapture.ERROR_UNKNOWN, "Failed to submit capture request"))
+        assertTrue(!CameraEngine.shouldFallbackToCompatCapture(ImageCapture.ERROR_FILE_IO, "Disk full"))
+        assertTrue(!CameraEngine.shouldFallbackToCompatCapture(ImageCapture.ERROR_INVALID_CAMERA, "Closed"))
+    }
+
+    @Test
+    fun formatCaptureErrorIncludesRootCauseDetails() {
+        val nested = IllegalStateException("Outer", IllegalArgumentException("Unsupported template"))
+        assertEquals(
+            "Failed to submit capture request (IllegalArgumentException: Unsupported template)",
+            CameraEngine.formatCaptureError("Failed to submit capture request", nested)
+        )
+        assertEquals(
+            "Failed to submit capture request",
+            CameraEngine.formatCaptureError("Failed to submit capture request", null)
+        )
+        assertEquals(
+            "Capture error (RuntimeException)",
+            CameraEngine.formatCaptureError(null, RuntimeException())
+        )
+    }
 }
