@@ -242,12 +242,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var lastBoundPhotoMode: PhotoQualityMode? = null
+    private var lastBoundVideoResolution: VideoResolution? = null
+    private var lastBoundVideoStab: Boolean? = null
+    private var lastBoundVideoFps60: Boolean? = null
+
     override fun onResume() {
         super.onResume()
         orientationListener.enable()
         overlayView.gridMode = prefs.gridMode
         refreshTopBarLabels()
         if (hasCameraPermission()) {
+            if (::cameraEngine.isInitialized && (
+                    lastBoundPhotoMode != null && (
+                        lastBoundPhotoMode != prefs.photoMode ||
+                        lastBoundVideoResolution != prefs.videoResolution ||
+                        lastBoundVideoStab != prefs.videoStabilization ||
+                        lastBoundVideoFps60 != prefs.videoFps60
+                    )
+                )
+            ) {
+                rebindCamera()
+            }
             refreshThumbnail()
         }
     }
@@ -278,7 +294,15 @@ class MainActivity : ComponentActivity() {
         permissionLauncher.launch(perms.toTypedArray())
     }
 
+    private fun recordBoundSettings() {
+        lastBoundPhotoMode = prefs.photoMode
+        lastBoundVideoResolution = prefs.videoResolution
+        lastBoundVideoStab = prefs.videoStabilization
+        lastBoundVideoFps60 = prefs.videoFps60
+    }
+
     private fun startCamera() {
+        recordBoundSettings()
         cameraEngine.start(
             photoMode = prefs.photoMode,
             videoResolution = prefs.videoResolution,
@@ -295,6 +319,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun rebindCamera() {
+        recordBoundSettings()
         cameraEngine.bindUseCases(
             photoMode = prefs.photoMode,
             videoResolution = prefs.videoResolution,
