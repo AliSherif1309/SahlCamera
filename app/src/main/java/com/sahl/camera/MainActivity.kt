@@ -1358,7 +1358,9 @@ class MainActivity : ComponentActivity() {
                 pendingPhotoSaves = (pendingPhotoSaves - 1).coerceAtLeast(0)
                 if (pendingPhotoSaves == 0) openGalleryWhenSaved = false
             }
-            Toast.makeText(this, "${getString(R.string.capture_failed)}: $msg", Toast.LENGTH_SHORT).show()
+            if (!isDestroyed && !isFinishing) {
+                Toast.makeText(this, "${getString(R.string.capture_failed)}: $msg", Toast.LENGTH_SHORT).show()
+            }
         }
 
         if (proState.enabled && proState.captureRaw && proCaps.supportsRaw) {
@@ -1384,7 +1386,7 @@ class MainActivity : ComponentActivity() {
             enhanceHd = prefs.photoMode != PhotoQualityMode.FAST,
             stripMetadata = prefs.stripMetadata,
             cropToSquare = prefs.aspectRatio == PhotoAspectRatio.RATIO_1_1,
-            onQuickThumbnail = { bmp -> btnThumbnail.setImageBitmap(bmp) },
+            onQuickThumbnail = { bmp -> if (!isDestroyed && !isFinishing) btnThumbnail.setImageBitmap(bmp) },
             onSaved = onSaved,
             onFailed = onFailed
         )
