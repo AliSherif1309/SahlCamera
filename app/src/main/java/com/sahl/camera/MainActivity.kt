@@ -51,7 +51,7 @@ import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : ComponentActivity() {
     private lateinit var prefs: Prefs
@@ -117,11 +117,10 @@ class MainActivity : ComponentActivity() {
 
     private data class BurstFrame(val file: File, val rot: Int, val mirror: Boolean, val sharpness: Float, val thumb: Bitmap?)
     private val burstActive = AtomicBoolean(false)
-    private val burstInFlight = AtomicBoolean(false)
-    private val burstFrames = mutableListOf<BurstFrame>()
-    private var burstDir: File? = null
+    private val burstSessionSeq = AtomicLong(0L)
+    private var currentBurstSession: BurstSession<BurstFrame>? = null
     private var burstRunnable: Runnable? = null
-    private val burstCounter = AtomicInteger(0)
+    private var burstStopRunnable: Runnable? = null
 
     private var isVideoMode = false
     private var isRecording = false
@@ -276,6 +275,12 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        burstRunnable?.let { mainHandler.removeCallbacks(it) }
+        burstRunnable = null
+        burstStopRunnable?.let { mainHandler.removeCallbacks(it) }
+        burstStopRunnable = null
+        currentBurstSession?.requestCleanup()
+        currentBurstSession = null
         countDownTimer?.cancel()
         shutterAudio.release()
         cameraEngine.release()
@@ -1738,45 +1743,48 @@ class MainActivity : ComponentActivity() {
 
     private fun startBurstCapture() {
         if (burstActive.getAndSet(true)) return
-        burstFrames.clear()
-        burstCounter.set(0)
-        val dir = File(cacheDir, "burst_${System.currentTimeMillis()}").apply { mkdirs() }
-        burstDir = dir
+        burstStopRunnable?.let { mainHandler.removeCallbacks(it) }
+        burstStopRunnable = null
+        currentBurstSession?.requestCleanup()
+
+        val session = BurstSession.create<BurstFrame>(cacheDir, burstSessionSeq.incrementAndGet())
+        currentBurstSession = session
         burstBadge.visibility = View.VISIBLE
         burstBadge.text = getString(R.string.burst_count, 0)
 
         val tick = object : Runnable {
             override fun run() {
-                if (!burstActive.get() || burstCounter.get() >= 20) {
-                    if (burstCounter.get() >= 20) stopBurstCapture(showReview = true)
+                if (!burstActive.get() || currentBurstSession !== session || session.currentCount() >= session.maxFrames) {
+                    if (session.currentCount() >= session.maxFrames) stopBurstCapture(showReview = true)
                     return
                 }
-                if (!burstInFlight.getAndSet(true)) {
+                if (session.tryBeginFrame()) {
                     cameraEngine.takeBurstFrame(
                         onFrame = { bytes, rot, mirror ->
                             try {
-                                val idx = burstCounter.incrementAndGet()
-                                val f = File(dir, "frame_$idx.jpg")
-                                f.writeBytes(bytes)
-                                val thumb = HdEnhancer.decodeQuickThumbnail(bytes, rot, mirror && prefs.mirrorFront)
+                                val written = session.writeFrame(bytes) ?: return@takeBurstFrame
+                                val mirrorUsed = mirror && prefs.mirrorFront
+                                val thumb = HdEnhancer.decodeQuickThumbnail(bytes, rot, mirrorUsed)
                                 val sharp = if (thumb != null) {
                                     val px = IntArray(thumb.width * thumb.height)
                                     thumb.getPixels(px, 0, thumb.width, 0, 0, thumb.width, thumb.height)
                                     ProMath.computeSharpness(px, thumb.width, thumb.height)
                                 } else 0f
-                                synchronized(burstFrames) {
-                                    burstFrames.add(BurstFrame(f, rot, mirror && prefs.mirrorFront, sharp, thumb))
+                                if (!session.addFrameIfOpen(BurstFrame(written.file, rot, mirrorUsed, sharp, thumb))) {
+                                    return@takeBurstFrame
                                 }
                                 runOnUiThread {
-                                    shutterAudio.playShutter(prefs.shutterSound)
-                                    burstBadge.text = getString(R.string.burst_count, idx)
+                                    if (currentBurstSession === session && burstActive.get()) {
+                                        shutterAudio.playShutter(prefs.shutterSound)
+                                        burstBadge.text = getString(R.string.burst_count, written.index)
+                                    }
                                 }
                             } finally {
-                                burstInFlight.set(false)
+                                session.finishFrame()
                             }
                         },
                         onError = {
-                            burstInFlight.set(false)
+                            session.finishFrame()
                         }
                     )
                 }
@@ -1788,28 +1796,38 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stopBurstCapture(showReview: Boolean) {
-        if (!burstActive.getAndSet(false)) return
+        val wasActive = burstActive.getAndSet(false)
         burstRunnable?.let { mainHandler.removeCallbacks(it) }
         burstRunnable = null
         burstBadge.visibility = View.GONE
 
-        mainHandler.postDelayed({
-            val snapshot = synchronized(burstFrames) { burstFrames.toList() }
-            if (showReview && snapshot.isNotEmpty()) {
-                showBurstReviewDialog(snapshot)
+        if (!showReview) {
+            burstStopRunnable?.let { mainHandler.removeCallbacks(it) }
+            burstStopRunnable = null
+            currentBurstSession?.requestCleanup()
+            currentBurstSession = null
+            return
+        }
+        if (!wasActive) return
+
+        val session = currentBurstSession ?: return
+        burstStopRunnable?.let { mainHandler.removeCallbacks(it) }
+        val stopTask = Runnable {
+            burstStopRunnable = null
+            if (currentBurstSession !== session) return@Runnable
+            val snapshot = session.closeAndSnapshot()
+            if (snapshot.isNotEmpty() && !isFinishing && !isDestroyed) {
+                showBurstReviewDialog(session, snapshot)
             } else {
-                cleanupBurstFiles()
+                session.requestCleanup()
+                if (currentBurstSession === session) currentBurstSession = null
             }
-        }, 250L)
+        }
+        burstStopRunnable = stopTask
+        mainHandler.postDelayed(stopTask, 250L)
     }
 
-    private fun cleanupBurstFiles() {
-        burstDir?.deleteRecursively()
-        burstDir = null
-        synchronized(burstFrames) { burstFrames.clear() }
-    }
-
-    private fun showBurstReviewDialog(frames: List<BurstFrame>) {
+    private fun showBurstReviewDialog(session: BurstSession<BurstFrame>, frames: List<BurstFrame>) {
         val bestIdx = frames.indices.maxByOrNull { frames[it].sharpness } ?: 0
         var selectedIdx = bestIdx
         val dp = resources.displayMetrics.density
@@ -1870,26 +1888,35 @@ class MainActivity : ComponentActivity() {
         }
 
         val loc = if (prefs.saveLocation && !prefs.stripMetadata) getLastKnownLocation() else null
+        fun cleanupThisSession() {
+            session.requestCleanup()
+            if (currentBurstSession === session) currentBurstSession = null
+        }
+
         fun saveFrames(toSave: List<BurstFrame>) {
             Thread {
                 var lastUri: Uri? = null
-                for (f in toSave) {
-                    val bytes = try { f.file.readBytes() } catch (_: Exception) { continue }
-                    val u = HdEnhancer.enhanceAndSave(
-                        context = this,
-                        jpegBytes = bytes,
-                        rotationDegrees = f.rot,
-                        mirrorHorizontal = f.mirror,
-                        folder = prefs.saveFolder,
-                        location = loc,
-                        stripMetadata = prefs.stripMetadata,
-                        cropToSquare = prefs.aspectRatio == PhotoAspectRatio.RATIO_1_1,
-                        applyEnhancement = prefs.photoMode != PhotoQualityMode.FAST
-                    )
-                    if (u != null) lastUri = u
+                try {
+                    for (f in toSave) {
+                        val bytes = try { f.file.readBytes() } catch (_: Exception) { continue }
+                        val u = HdEnhancer.enhanceAndSave(
+                            context = this,
+                            jpegBytes = bytes,
+                            rotationDegrees = f.rot,
+                            mirrorHorizontal = f.mirror,
+                            folder = prefs.saveFolder,
+                            location = loc,
+                            stripMetadata = prefs.stripMetadata,
+                            cropToSquare = prefs.aspectRatio == PhotoAspectRatio.RATIO_1_1,
+                            applyEnhancement = prefs.photoMode != PhotoQualityMode.FAST
+                        )
+                        if (u != null) lastUri = u
+                    }
+                } finally {
+                    session.requestCleanup()
                 }
                 runOnUiThread {
-                    cleanupBurstFiles()
+                    if (currentBurstSession === session) currentBurstSession = null
                     if (lastUri != null) {
                         updateThumbnailFromUri(lastUri, false)
                         Toast.makeText(this, getString(R.string.saved_photo), Toast.LENGTH_SHORT).show()
@@ -1908,9 +1935,9 @@ class MainActivity : ComponentActivity() {
                 saveFrames(frames)
             }
             .setNegativeButton(R.string.burst_discard) { _, _ ->
-                cleanupBurstFiles()
+                cleanupThisSession()
             }
-            .setOnCancelListener { cleanupBurstFiles() }
+            .setOnCancelListener { cleanupThisSession() }
             .show()
     }
 

@@ -217,4 +217,88 @@ class CameraLogicTest {
             CameraEngine.formatCaptureError(null, RuntimeException())
         )
     }
+
+    @Test
+    fun burstSessionDefersCleanupUntilInFlightFrameFinishes() {
+        val cacheDir = java.nio.file.Files.createTempDirectory("burst_test_cache").toFile()
+        try {
+            val session = BurstSession.create<String>(cacheDir, sessionId = 1L, nowMs = 1000L)
+            assertTrue(session.tryBeginFrame())
+
+            // Simulates user releasing shutter early -> cleanup requested while frame_1 is in-flight
+            session.requestCleanup()
+            assertTrue("Directory should remain until in-flight frame finishes", session.dir.exists())
+
+            // Late callback arrives: writeFrame returns null without throwing FileNotFoundException
+            val written = session.writeFrame(byteArrayOf(1, 2, 3))
+            assertEquals(null, written)
+            assertTrue(!session.addFrameIfOpen("frame_1"))
+
+            // Frame finishes -> deferred cleanup deletes directory
+            session.finishFrame()
+            assertTrue("Directory should be deleted after finishFrame()", !session.dir.exists())
+        } finally {
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun burstSessionRecreatesDeletedDirectoryAndHandlesUnwritableParent() {
+        val cacheDir = java.nio.file.Files.createTempDirectory("burst_test_recreate").toFile()
+        try {
+            val session = BurstSession.create<String>(cacheDir, sessionId = 2L, nowMs = 2000L)
+            assertTrue(session.tryBeginFrame())
+
+            // Simulate OS cache eviction deleting burst directory before write
+            assertTrue(session.dir.deleteRecursively())
+            val written = session.writeFrame(byteArrayOf(9, 8, 7))
+            assertTrue(written != null)
+            assertTrue(written!!.file.exists())
+            assertEquals(1, written.index)
+            session.finishFrame()
+
+            // Simulate unwritable parent (regular file where directory should be) -> returns null gracefully
+            val blockerFile = java.io.File(cacheDir, "not_a_dir").apply { writeText("x") }
+            val brokenSession = BurstSession<String>(java.io.File(blockerFile, "child"))
+            assertTrue(brokenSession.tryBeginFrame())
+            assertEquals(null, brokenSession.writeFrame(byteArrayOf(1, 2)))
+            brokenSession.finishFrame()
+        } finally {
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun burstSessionCloseAndSnapshotIsolatesConcurrentSessions() {
+        val cacheDir = java.nio.file.Files.createTempDirectory("burst_test_iso").toFile()
+        try {
+            val s1 = BurstSession.create<String>(cacheDir, sessionId = 1L, nowMs = 3000L)
+            val s2 = BurstSession.create<String>(cacheDir, sessionId = 2L, nowMs = 3000L)
+
+            assertTrue(s1.tryBeginFrame())
+            val w1 = s1.writeFrame(byteArrayOf(1))
+            assertTrue(w1 != null)
+            assertTrue(s1.addFrameIfOpen("f1"))
+            s1.finishFrame()
+
+            val snap = s1.closeAndSnapshot()
+            assertEquals(listOf("f1"), snap)
+            assertTrue(!s1.tryBeginFrame())
+            assertEquals(null, s1.writeFrame(byteArrayOf(2)))
+
+            // Session 2 remains unaffected when Session 1 cleans up
+            assertTrue(s2.tryBeginFrame())
+            s1.requestCleanup()
+            assertTrue(!s1.dir.exists())
+            assertTrue(s2.dir.exists())
+            val w2 = s2.writeFrame(byteArrayOf(3))
+            assertTrue(w2 != null)
+            assertTrue(w2!!.file.exists())
+            s2.finishFrame()
+            s2.requestCleanup()
+            assertTrue(!s2.dir.exists())
+        } finally {
+            cacheDir.deleteRecursively()
+        }
+    }
 }
