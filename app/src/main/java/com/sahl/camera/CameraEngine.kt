@@ -309,11 +309,15 @@ class CameraEngine(
 
         val videoStabModes = chars?.getCameraCharacteristic(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
         val supportsEis = videoStabModes?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+        val afModes = chars?.getCameraCharacteristic(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+        val supportsContinuousVideoAf = afModes?.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO) == true
         val fpsRanges = chars?.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-        val supports60 = fpsRanges?.any { it.upper >= 60 } == true
+        val selected60FpsPair = resolveVideo60FpsRange(fpsRanges?.map { it.lower to it.upper }.orEmpty())
         supportsVideoStabilization = supportsEis || supportsOis
-        supportsVideo60Fps = supports60
+        supportsVideo60Fps = selected60FpsPair != null
         onVideoCapabilitiesChanged?.invoke(supportsVideoStabilization, supportsVideo60Fps)
+
+        val useVideoEis = isVideoMode && videoStabilization && supportsEis
 
         val previewBuilder = Preview.Builder()
             .setResolutionSelector(previewResolutionSelector)
@@ -324,8 +328,29 @@ class CameraEngine(
                 if (supportsFaceDetect) {
                     setCaptureRequestOption(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE)
                 }
-                if (supportsOis) {
-                    setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                if (isVideoMode) {
+                    if (supportsContinuousVideoAf) {
+                        setCaptureRequestOption(
+                            CaptureRequest.CONTROL_AF_MODE,
+                            CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                        )
+                    }
+                    if (useVideoEis) {
+                        setCaptureRequestOption(
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                        )
+                    } else if (videoStabilization && supportsOis) {
+                        setCaptureRequestOption(
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                        )
+                    }
+                } else if (supportsOis) {
+                    setCaptureRequestOption(
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                    )
                 }
             }
         }
@@ -333,6 +358,7 @@ class CameraEngine(
         val preview = previewBuilder.build()
             .also { it.setSurfaceProvider(previewView.surfaceProvider) }
 
+        camera?.cameraControl?.cancelFocusAndMetering()
         activeProvider.unbindAll()
 
         if (isVideoMode) {
@@ -349,20 +375,21 @@ class CameraEngine(
                 .build()
             val vcBuilder = VideoCapture.Builder(recorder)
                 .setTargetRotation(currentRotation)
-            if (videoStabilization && supportsVideoStabilization) {
+            if (useVideoEis && !compatSafeCapture) {
                 Camera2Interop.Extender(vcBuilder).setCaptureRequestOption(
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
                 )
             }
-            if (videoFps60 && supportsVideo60Fps) {
-                vcBuilder.setTargetFrameRate(Range(60, 60))
+            if (videoFps60 && selected60FpsPair != null) {
+                vcBuilder.setTargetFrameRate(Range(selected60FpsPair.first, selected60FpsPair.second))
             }
             val vc = vcBuilder.build()
             videoCapture = vc
 
             val snapIc = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                .setFlashMode(ImageCapture.FLASH_MODE_OFF)
                 .setTargetRotation(currentRotation)
                 .build()
 
@@ -490,11 +517,27 @@ class CameraEngine(
         }
         val camHasFlash = camera?.cameraInfo?.hasFlashUnit() == true
         if (camHasFlash) {
-            camera?.cameraControl?.enableTorch(isTorchOn)
+            val enableTorch = if (isVideoMode) {
+                shouldEnableTorchInVideoMode(camHasFlash, isTorchOn)
+            } else {
+                isTorchOn
+            }
+            camera?.cameraControl?.enableTorch(enableTorch)
         } else {
             isTorchOn = false
         }
-        if (!isVideoMode && currentProState.enabled) {
+        if (isVideoMode) {
+            if (currentProState.enabled) {
+                currentProState = currentProState.copy(enabled = false)
+            }
+            camera?.let { cam ->
+                try {
+                    Camera2CameraControl.from(cam.cameraControl).clearCaptureRequestOptions()
+                } catch (_: Exception) { }
+                cam.cameraControl.cancelFocusAndMetering()
+            }
+            resetExposureCompensation()
+        } else if (currentProState.enabled) {
             applyProState(currentProState)
         }
 
@@ -509,7 +552,8 @@ class CameraEngine(
             val exp = info.exposureState
             if (exp.isExposureCompensationSupported) {
                 val range = exp.exposureCompensationRange
-                onExposureRangeChanged?.invoke(range.lower, range.upper, exp.exposureCompensationIndex)
+                val initialIndex = if (isVideoMode) 0.coerceIn(range.lower, range.upper) else exp.exposureCompensationIndex
+                onExposureRangeChanged?.invoke(range.lower, range.upper, initialIndex)
             } else {
                 onExposureRangeChanged?.invoke(0, 0, 0)
             }
@@ -603,7 +647,11 @@ class CameraEngine(
     fun setFlashMode(flashMode: Int) {
         val hasFlash = camera?.cameraInfo?.hasFlashUnit() ?: (lensFacing == CameraSelector.LENS_FACING_BACK)
         if (isVideoMode) {
-            camera?.cameraControl?.enableTorch(hasFlash && (isTorchOn || flashMode == 1))
+            // Photo flash mode (ON/AUTO) must never trigger a flash burst or unintended torch toggle in Video mode.
+            imageCapture?.flashMode = ImageCapture.FLASH_MODE_OFF
+            if (hasFlash) {
+                camera?.cameraControl?.enableTorch(shouldEnableTorchInVideoMode(hasFlash, isTorchOn))
+            }
         } else {
             imageCapture?.flashMode = if (hasFlash) mapFlashMode(flashMode) else ImageCapture.FLASH_MODE_OFF
         }
@@ -646,7 +694,7 @@ class CameraEngine(
         val factory = previewView.meteringPointFactory
         val point = factory.createPoint(x, y)
         val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
-            .setAutoCancelDuration(5, TimeUnit.SECONDS)
+            .setAutoCancelDuration(focusAutoCancelSeconds(isVideoMode), TimeUnit.SECONDS)
             .build()
         val seq = focusRequestSeq.incrementAndGet()
         val future = camera?.cameraControl?.startFocusAndMetering(action)
@@ -1061,6 +1109,27 @@ class CameraEngine(
         }
     }
 
+    private fun prepareVideoRecordingStart() {
+        // Never unbind/rebind on record press; only clear stale AE/AF locks and unintended flash/EV state.
+        if (isAeAfLocked) {
+            focusRequestSeq.incrementAndGet()
+            camera?.cameraControl?.cancelFocusAndMetering()
+            isAeAfLocked = false
+            onAeAfLockChanged?.invoke(false)
+        }
+        val exp = camera?.cameraInfo?.exposureState
+        if (!userAdjustedExposure && exp != null && exp.isExposureCompensationSupported && exp.exposureCompensationIndex != 0) {
+            val zero = 0.coerceIn(exp.exposureCompensationRange.lower, exp.exposureCompensationRange.upper)
+            camera?.cameraControl?.setExposureCompensationIndex(zero)
+            onExposureIndexChanged?.invoke(zero)
+        }
+        imageCapture?.flashMode = ImageCapture.FLASH_MODE_OFF
+        val camHasFlash = camera?.cameraInfo?.hasFlashUnit() == true
+        if (camHasFlash && shouldEnableTorchInVideoMode(camHasFlash, isTorchOn)) {
+            camera?.cameraControl?.enableTorch(true)
+        }
+    }
+
     @SuppressLint("MissingPermission")
     fun startOrStopRecording(
         folder: SaveFolder,
@@ -1076,6 +1145,7 @@ class CameraEngine(
             return
         }
         val vc = videoCapture ?: return
+        prepareVideoRecordingStart()
         var externalPfd: android.os.ParcelFileDescriptor? = null
         var pending = if (externalOutputUri != null) {
             externalPfd = try {
@@ -1152,6 +1222,20 @@ class CameraEngine(
             1 -> ImageCapture.FLASH_MODE_ON
             2 -> ImageCapture.FLASH_MODE_OFF
             else -> ImageCapture.FLASH_MODE_AUTO
+        }
+
+        fun focusAutoCancelSeconds(isVideoMode: Boolean): Long =
+            if (isVideoMode) 4L else 5L
+
+        fun shouldEnableTorchInVideoMode(hasFlash: Boolean, isTorchOn: Boolean): Boolean =
+            hasFlash && isTorchOn
+
+        fun resolveVideo60FpsRange(availableRanges: List<Pair<Int, Int>>): Pair<Int, Int>? {
+            if (availableRanges.isEmpty()) return null
+            availableRanges.firstOrNull { it.first == 60 && it.second == 60 }?.let { return it }
+            return availableRanges
+                .filter { it.second == 60 && it.first > 0 }
+                .maxByOrNull { it.first }
         }
 
         fun shouldFallbackToCompatCapture(errorCode: Int, message: String?): Boolean {

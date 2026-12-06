@@ -301,4 +301,39 @@ class CameraLogicTest {
             cacheDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun keepScreenOnStaysActiveInForegroundAndDuringRecording() {
+        assertTrue(MainActivity.shouldKeepScreenOn(isForeground = true, isRecording = false))
+        assertTrue(MainActivity.shouldKeepScreenOn(isForeground = true, isRecording = true))
+        assertTrue(MainActivity.shouldKeepScreenOn(isForeground = false, isRecording = true))
+        assertTrue(!MainActivity.shouldKeepScreenOn(isForeground = false, isRecording = false))
+    }
+
+    @Test
+    fun videoFocusAutoCancelAndTorchIsolationBehaveSafely() {
+        assertEquals(4L, CameraEngine.focusAutoCancelSeconds(isVideoMode = true))
+        assertEquals(5L, CameraEngine.focusAutoCancelSeconds(isVideoMode = false))
+
+        assertTrue(!CameraEngine.shouldEnableTorchInVideoMode(hasFlash = true, isTorchOn = false))
+        assertTrue(!CameraEngine.shouldEnableTorchInVideoMode(hasFlash = false, isTorchOn = true))
+        assertTrue(CameraEngine.shouldEnableTorchInVideoMode(hasFlash = true, isTorchOn = true))
+    }
+
+    @Test
+    fun video60FpsRangeSelectionAvoidsUnsupportedFixedRange() {
+        assertEquals(
+            60 to 60,
+            CameraEngine.resolveVideo60FpsRange(listOf(15 to 30, 30 to 30, 30 to 60, 60 to 60))
+        )
+        assertEquals(
+            30 to 60,
+            CameraEngine.resolveVideo60FpsRange(listOf(15 to 30, 15 to 60, 30 to 60))
+        )
+        assertEquals(
+            null,
+            CameraEngine.resolveVideo60FpsRange(listOf(15 to 30, 30 to 30))
+        )
+        assertEquals(null, CameraEngine.resolveVideo60FpsRange(emptyList()))
+    }
 }
