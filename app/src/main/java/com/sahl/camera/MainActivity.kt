@@ -2,24 +2,20 @@ package com.sahl.camera
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.Typeface
+import android.graphics.PorterDuff
 import android.graphics.drawable.GradientDrawable
 import android.location.Location
 import android.location.LocationManager
 import android.net.Uri
 import android.net.wifi.WifiNetworkSuggestion
-import android.os.Build
 import android.os.Bundle
 import android.os.CountDownTimer
 import android.os.Handler
@@ -36,21 +32,24 @@ import android.view.OrientationEventListener
 import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.View
-import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.DrawableRes
 import androidx.camera.core.CameraSelector
 import androidx.camera.extensions.ExtensionMode
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -61,6 +60,12 @@ import kotlin.math.abs
 import kotlin.math.ln
 
 class MainActivity : ComponentActivity() {
+    private data class HudPill(
+        val container: LinearLayout,
+        val icon: ImageView?,
+        val label: TextView?
+    )
+
     private lateinit var prefs: Prefs
     private lateinit var qrHistory: QrHistoryStore
     private lateinit var previewView: PreviewView
@@ -74,20 +79,22 @@ class MainActivity : ComponentActivity() {
     private lateinit var permissionOverlay: LinearLayout
     private lateinit var viewfinderFrame: FrameLayout
     private lateinit var bottomContainer: LinearLayout
+    private lateinit var topScroll: HorizontalScrollView
     private lateinit var topBar: LinearLayout
-    private lateinit var btnFlash: TextView
-    private lateinit var btnTorch: TextView
-    private lateinit var btnAspect: TextView
-    private lateinit var btnQuality: TextView
-    private lateinit var btnTimer: TextView
-    private lateinit var btnPro: TextView
-    private lateinit var btnCleanExif: TextView
-    private lateinit var btnStab: TextView
-    private lateinit var btnFps: TextView
-    private lateinit var btnQrHistory: TextView
-    private lateinit var btnSettings: TextView
-    private lateinit var qrBanner: TextView
-    private lateinit var aeAfLockPill: TextView
+    private lateinit var btnFlash: HudPill
+    private lateinit var btnTorch: HudPill
+    private lateinit var btnAspect: HudPill
+    private lateinit var btnQuality: HudPill
+    private lateinit var btnTimer: HudPill
+    private lateinit var btnPro: HudPill
+    private lateinit var btnCleanExif: HudPill
+    private lateinit var btnStab: HudPill
+    private lateinit var btnFps: HudPill
+    private lateinit var btnQrHistory: HudPill
+    private lateinit var btnSettings: HudPill
+    private lateinit var qrBanner: LinearLayout
+    private lateinit var qrBannerText: TextView
+    private lateinit var aeAfLockPill: LinearLayout
     private lateinit var focusHintPill: TextView
     private var lastQrText: String? = null
     private val hideQrRunnable = Runnable { if (::qrBanner.isInitialized) qrBanner.visibility = View.GONE }
@@ -123,9 +130,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var btnThumbnail: ImageView
     private lateinit var btnShutter: View
     private lateinit var shutterInner: View
-    private lateinit var btnPauseResume: TextView
-    private lateinit var btnVideoSnapshot: TextView
-    private lateinit var btnFlip: TextView
+    private lateinit var btnPauseResume: FrameLayout
+    private lateinit var btnPauseResumeIcon: ImageView
+    private lateinit var btnVideoSnapshot: FrameLayout
+    private lateinit var btnFlip: FrameLayout
 
     private data class BurstFrame(val file: File, val rot: Int, val mirror: Boolean, val sharpness: Float, val thumb: Bitmap?)
     private val burstActive = AtomicBoolean(false)
@@ -165,6 +173,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
+        )
         SahlCore.catchCrashes(this)
         prefs = Prefs(this)
         qrHistory = QrHistoryStore(this)
@@ -385,10 +397,96 @@ class MainActivity : ComponentActivity() {
         )
     }
 
+    private fun styleHudPill(pill: HudPill, active: Boolean) {
+        val emerald = SahlUi.color(this, R.color.sahl_hud_emerald)
+        val idle = SahlUi.color(this, R.color.sahl_hud_scrim)
+        val gold = SahlUi.color(this, R.color.sahl_gold)
+        val border = SahlUi.color(this, R.color.sahl_hud_border)
+        pill.container.background = SahlUi.rippleDrawable(
+            c = this,
+            fillColor = if (active) emerald else idle,
+            radiusDp = 18f,
+            strokeColor = if (active) gold else border,
+            strokeWidthDp = if (active) 1.25f else 0.75f
+        )
+        pill.icon?.setColorFilter(if (active) gold else Color.WHITE, PorterDuff.Mode.SRC_IN)
+        pill.label?.setTextColor(if (active) gold else Color.WHITE)
+    }
+
+    private fun hudPill(
+        @DrawableRes iconRes: Int? = null,
+        initialText: String? = null,
+        contentDesc: String,
+        marginEndDp: Float = 6f,
+        onClick: () -> Unit
+    ): HudPill {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            val hPad = SahlUi.dp(this@MainActivity, if (initialText != null) 10f else 9f)
+            val vPad = SahlUi.dp(this@MainActivity, 6f)
+            setPadding(hPad, vPad, hPad, vPad)
+            minimumHeight = SahlUi.dp(this@MainActivity, 34f)
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                marginEnd = SahlUi.dp(this@MainActivity, marginEndDp)
+            }
+            contentDescription = contentDesc
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+        val iconView = iconRes?.let { res ->
+            SahlUi.iconView(this, res, sizeDp = 17f, tintColor = Color.WHITE, contentDesc = null).apply {
+                if (initialText != null) {
+                    (layoutParams as LinearLayout.LayoutParams).marginEnd = SahlUi.dp(this@MainActivity, 4f)
+                }
+            }.also { container.addView(it) }
+        }
+        val labelView = initialText?.let { txt ->
+            TextView(this).apply {
+                text = txt
+                textSize = 12f
+                setTextColor(Color.WHITE)
+                SahlUi.applyFont(this, bold = true)
+            }.also { container.addView(it) }
+        }
+        return HudPill(container, iconView, labelView).also { styleHudPill(it, active = false) }
+    }
+
+    private fun circleIconButton(
+        @DrawableRes iconRes: Int,
+        sizeDp: Float,
+        iconSizeDp: Float,
+        contentDesc: String,
+        onClick: () -> Unit
+    ): Pair<FrameLayout, ImageView> {
+        val iv = SahlUi.iconView(this, iconRes, sizeDp = iconSizeDp, tintColor = Color.WHITE, contentDesc = null)
+        val btn = FrameLayout(this).apply {
+            background = SahlUi.rippleDrawable(
+                c = this@MainActivity,
+                fillColor = SahlUi.color(this@MainActivity, R.color.sahl_hud_scrim),
+                radiusDp = sizeDp / 2f,
+                strokeColor = SahlUi.color(this@MainActivity, R.color.sahl_hud_border),
+                strokeWidthDp = 1f
+            )
+            contentDescription = contentDesc
+            isClickable = true
+            isFocusable = true
+            addView(iv, FrameLayout.LayoutParams(SahlUi.dp(this@MainActivity, iconSizeDp), SahlUi.dp(this@MainActivity, iconSizeDp), Gravity.CENTER))
+            setOnClickListener { onClick() }
+        }
+        return btn to iv
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun buildUi() {
         val dp = resources.displayMetrics.density
-        val accent = Color.parseColor("#0E6B4E")
+        val gold = SahlUi.color(this, R.color.sahl_gold)
+        val hudEmerald = SahlUi.color(this, R.color.sahl_hud_emerald)
+        val hudPanel = SahlUi.color(this, R.color.sahl_hud_panel)
+        val hudScrim = SahlUi.color(this, R.color.sahl_hud_scrim)
+        val hudBorder = SahlUi.color(this, R.color.sahl_hud_border)
+        val danger = SahlUi.color(this, R.color.sahl_danger)
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -397,20 +495,14 @@ class MainActivity : ComponentActivity() {
         val mainColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
-            setOnApplyWindowInsetsListener { v, insets ->
-                val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout())
-                v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-                insets
-            }
-            requestApplyInsets()
         }
         root.addView(mainColumn, FrameLayout.LayoutParams(-1, -1))
 
         screenFlashOverlay = View(this).apply {
             visibility = View.GONE
             background = GradientDrawable().apply {
-                setColor(0xE8FFF4E0.toInt())
-                setStroke((14 * dp).toInt(), 0xFFFFE0B2.toInt())
+                setColor(SahlUi.color(this@MainActivity, R.color.sahl_screen_flash_fill))
+                setStroke((14 * dp).toInt(), SahlUi.color(this@MainActivity, R.color.sahl_screen_flash_stroke))
             }
         }
 
@@ -498,34 +590,30 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.BLACK)
-            setPadding((10 * dp).toInt(), (10 * dp).toInt(), (10 * dp).toInt(), (10 * dp).toInt())
+            setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
         }
 
-        fun topPill(initial: String, onClick: () -> Unit): TextView = TextView(this).apply {
-            text = initial
-            textSize = 12.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                setColor(Color.argb(180, 32, 32, 32))
-                cornerRadius = 16 * dp
-            }
-            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
-            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = (6 * dp).toInt() }
-            setOnClickListener { onClick() }
-        }
-
-        btnFlash = topPill("") {
+        btnFlash = hudPill(
+            iconRes = R.drawable.ic_flash_auto,
+            initialText = getString(R.string.flash_auto),
+            contentDesc = getString(R.string.flash_auto)
+        ) {
             prefs.flashMode = (prefs.flashMode + 1) % 3
             cameraEngine.setFlashMode(prefs.flashMode)
             refreshTopBarLabels()
         }
-        btnTorch = topPill("💡") {
+        btnTorch = hudPill(
+            iconRes = R.drawable.ic_torch,
+            contentDesc = getString(R.string.flash_torch)
+        ) {
             cameraEngine.toggleTorch()
             refreshTopBarLabels()
         }
-        btnAspect = topPill("") {
+        btnAspect = hudPill(
+            iconRes = R.drawable.ic_aspect,
+            initialText = prefs.aspectRatio.label,
+            contentDesc = SahlUi.tr(this, "Aspect ratio", "نسبة الأبعاد")
+        ) {
             if (!isVideoMode && !isRecording) {
                 prefs.aspectRatio = PhotoAspectRatio.fromId((prefs.aspectRatio.id + 1) % PhotoAspectRatio.entries.size)
                 refreshModeTabs()
@@ -533,12 +621,19 @@ class MainActivity : ComponentActivity() {
                 rebindCamera()
             }
         }
-        btnQuality = topPill("") {
+        btnQuality = hudPill(
+            initialText = getString(R.string.mode_quality),
+            contentDesc = getString(R.string.setting_capture_mode)
+        ) {
             if (!isVideoMode) {
                 cyclePhotoMode()
             }
         }
-        btnTimer = topPill("") {
+        btnTimer = hudPill(
+            iconRes = R.drawable.ic_timer,
+            initialText = getString(R.string.timer_off),
+            contentDesc = SahlUi.tr(this, "Timer", "المؤقت")
+        ) {
             if (!isVideoMode) {
                 prefs.timerSeconds = when (prefs.timerSeconds) {
                     0 -> 3
@@ -548,7 +643,11 @@ class MainActivity : ComponentActivity() {
                 refreshTopBarLabels()
             }
         }
-        btnPro = topPill(getString(R.string.pro_mode)) {
+        btnPro = hudPill(
+            iconRes = R.drawable.ic_pro,
+            initialText = getString(R.string.pro_mode),
+            contentDesc = getString(R.string.pro_mode)
+        ) {
             if (!isVideoMode && proCaps.hasAnyManual) {
                 proState = proState.copy(enabled = !proState.enabled)
                 proPanel.visibility = if (proState.enabled) View.VISIBLE else View.GONE
@@ -558,7 +657,10 @@ class MainActivity : ComponentActivity() {
                 refreshTopBarLabels()
             }
         }
-        btnCleanExif = topPill("🛡") {
+        btnCleanExif = hudPill(
+            iconRes = R.drawable.ic_shield_exif,
+            contentDesc = getString(R.string.setting_strip_metadata)
+        ) {
             prefs.stripMetadata = !prefs.stripMetadata
             refreshTopBarLabels()
             Toast.makeText(
@@ -567,45 +669,57 @@ class MainActivity : ComponentActivity() {
                 Toast.LENGTH_SHORT
             ).show()
         }
-        btnStab = topPill("EIS") {
+        btnStab = hudPill(
+            initialText = "EIS",
+            contentDesc = getString(R.string.setting_video_stab)
+        ) {
             if (isVideoMode && !isRecording) {
                 prefs.videoStabilization = !prefs.videoStabilization
                 refreshTopBarLabels()
                 rebindCamera()
             }
         }
-        btnFps = topPill("30") {
+        btnFps = hudPill(
+            initialText = "30",
+            contentDesc = getString(R.string.setting_video_fps60)
+        ) {
             if (isVideoMode && !isRecording) {
                 prefs.videoFps60 = !prefs.videoFps60
                 refreshTopBarLabels()
                 rebindCamera()
             }
         }
-        btnQrHistory = topPill("🕒") {
+        btnQrHistory = hudPill(
+            iconRes = R.drawable.ic_history,
+            contentDesc = getString(R.string.qr_history)
+        ) {
             showQrHistoryDialog()
         }
         val spacer = View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
-        btnSettings = topPill("⚙") {
+        btnSettings = hudPill(
+            iconRes = R.drawable.ic_settings,
+            contentDesc = getString(R.string.settings_title),
+            marginEndDp = 0f
+        ) {
             if (!isRecording) startActivity(Intent(this, SettingsActivity::class.java))
-        }.apply {
-            (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
         }
 
-        topBar.addView(btnFlash)
-        topBar.addView(btnTorch)
-        topBar.addView(btnAspect)
-        topBar.addView(btnQuality)
-        topBar.addView(btnTimer)
-        topBar.addView(btnPro)
-        topBar.addView(btnCleanExif)
-        topBar.addView(btnStab)
-        topBar.addView(btnFps)
-        topBar.addView(btnQrHistory)
+        topBar.addView(btnFlash.container)
+        topBar.addView(btnTorch.container)
+        topBar.addView(btnAspect.container)
+        topBar.addView(btnQuality.container)
+        topBar.addView(btnTimer.container)
+        topBar.addView(btnPro.container)
+        topBar.addView(btnCleanExif.container)
+        topBar.addView(btnStab.container)
+        topBar.addView(btnFps.container)
+        topBar.addView(btnQrHistory.container)
         topBar.addView(spacer)
-        topBar.addView(btnSettings)
+        topBar.addView(btnSettings.container)
+
         val screenW = resources.displayMetrics.widthPixels
         val fourByThreeH = (screenW * 4f / 3f).toInt()
-        val topScroll = HorizontalScrollView(this).apply {
+        topScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             isFillViewport = true
             setBackgroundColor(Color.BLACK)
@@ -614,15 +728,35 @@ class MainActivity : ComponentActivity() {
         mainColumn.addView(topScroll, LinearLayout.LayoutParams(-1, -2))
         mainColumn.addView(viewfinderFrame, LinearLayout.LayoutParams(-1, fourByThreeH))
 
-        qrBanner = TextView(this).apply {
+        qrBannerText = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 13f
-            setTypeface(typeface, Typeface.BOLD)
+            SahlUi.applyFont(this, bold = true)
+            maxLines = 1
+        }
+        qrBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (8 * dp).toInt())
-            background = GradientDrawable().apply {
-                setColor(0xCC0E6B4E.toInt())
-                cornerRadius = 20 * dp
-            }
+            background = SahlUi.rippleDrawable(
+                c = this@MainActivity,
+                fillColor = hudEmerald,
+                radiusDp = 20f,
+                strokeColor = gold,
+                strokeWidthDp = 1.25f
+            )
+            addView(
+                SahlUi.iconView(
+                    c = this@MainActivity,
+                    iconRes = R.drawable.ic_qr,
+                    sizeDp = 17f,
+                    tintColor = gold,
+                    contentDesc = getString(R.string.qr_detected)
+                ).apply {
+                    (layoutParams as LinearLayout.LayoutParams).marginEnd = SahlUi.dp(this@MainActivity, 7f)
+                }
+            )
+            addView(qrBannerText)
             visibility = View.GONE
             setOnClickListener {
                 lastQrText?.let { showQrDialog(it) }
@@ -637,17 +771,35 @@ class MainActivity : ComponentActivity() {
         )
 
         // Compact AE/AF LOCK pill (tap to unlock)
-        aeAfLockPill = TextView(this).apply {
-            text = "AE/AF LOCK"
-            textSize = 11.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#D4AF37"))
+        aeAfLockPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             setPadding((12 * dp).toInt(), (5 * dp).toInt(), (12 * dp).toInt(), (5 * dp).toInt())
-            background = GradientDrawable().apply {
-                setColor(Color.argb(200, 20, 20, 20))
-                setStroke((1.5f * dp).toInt().coerceAtLeast(1), Color.parseColor("#D4AF37"))
-                cornerRadius = 14 * dp
-            }
+            background = SahlUi.rippleDrawable(
+                c = this@MainActivity,
+                fillColor = hudPanel,
+                radiusDp = 14f,
+                strokeColor = gold,
+                strokeWidthDp = 1.5f
+            )
+            contentDescription = "AE/AF Lock"
+            addView(
+                SahlUi.iconView(
+                    c = this@MainActivity,
+                    iconRes = R.drawable.ic_lock,
+                    sizeDp = 14f,
+                    tintColor = gold,
+                    contentDesc = null
+                ).apply {
+                    (layoutParams as LinearLayout.LayoutParams).marginEnd = SahlUi.dp(this@MainActivity, 5f)
+                }
+            )
+            addView(TextView(this@MainActivity).apply {
+                text = "AE/AF LOCK"
+                textSize = 11.5f
+                setTextColor(gold)
+                SahlUi.applyFont(this, bold = true)
+            })
             visibility = View.GONE
             setOnClickListener {
                 cameraEngine.cancelFocusAndMetering()
@@ -665,13 +817,10 @@ class MainActivity : ComponentActivity() {
         // Non-intrusive focus hint pill (e.g. "Manual focus active")
         focusHintPill = TextView(this).apply {
             textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
+            SahlUi.applyFont(this, bold = true)
             setPadding((12 * dp).toInt(), (5 * dp).toInt(), (12 * dp).toInt(), (5 * dp).toInt())
-            background = GradientDrawable().apply {
-                setColor(Color.argb(190, 20, 20, 20))
-                cornerRadius = 14 * dp
-            }
+            background = SahlUi.roundedDrawable(hudPanel, 14 * dp, hudBorder, (1 * dp).toInt().coerceAtLeast(1))
             visibility = View.GONE
         }
         viewfinderFrame.addView(
@@ -693,53 +842,43 @@ class MainActivity : ComponentActivity() {
             }
         )
 
-        // Recording Timer Badge + Live Mic Level Meter
+        // Recording Timer Badge + Live Mic Level Meter (topMargin set dynamically via WindowInsets)
         recordingBadgeContainer = LinearLayout(this).apply {
             visibility = View.GONE
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Color.argb(215, 210, 35, 35))
-                cornerRadius = 14 * dp
-            }
+            background = SahlUi.roundedDrawable(danger, 14 * dp)
             setPadding((12 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
         }
         recordingBadge = TextView(this).apply {
             textSize = 14f
-            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
+            SahlUi.applyFont(this, bold = true)
         }
         micMeterView = MicMeterView(this)
         recordingBadgeContainer.addView(recordingBadge)
         recordingBadgeContainer.addView(micMeterView, LinearLayout.LayoutParams((28 * dp).toInt(), (14 * dp).toInt()).apply {
             marginStart = (8 * dp).toInt()
         })
-        root.addView(recordingBadgeContainer, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-            topMargin = (64 * dp).toInt()
-        })
+        root.addView(recordingBadgeContainer, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
 
-        // Burst Count Badge
+        // Burst Count Badge (topMargin set dynamically via WindowInsets)
         burstBadge = TextView(this).apply {
             visibility = View.GONE
             textSize = 14f
-            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
-            background = GradientDrawable().apply {
-                setColor(0xDD0E6B4E.toInt())
-                cornerRadius = 14 * dp
-            }
+            SahlUi.applyFont(this, bold = true)
+            background = SahlUi.roundedDrawable(hudEmerald, 14 * dp, gold, (1.25f * dp).toInt().coerceAtLeast(1))
             setPadding((14 * dp).toInt(), (6 * dp).toInt(), (14 * dp).toInt(), (6 * dp).toInt())
         }
-        root.addView(burstBadge, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-            topMargin = (64 * dp).toInt()
-        })
+        root.addView(burstBadge, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
 
         // Timer Countdown Center Text
         timerCountdownText = TextView(this).apply {
             visibility = View.GONE
             textSize = 72f
-            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
+            SahlUi.applyFont(this, bold = true)
             setShadowLayer(12f, 0f, 4f, Color.BLACK)
         }
         root.addView(timerCountdownText, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
@@ -748,20 +887,21 @@ class MainActivity : ComponentActivity() {
         exposureContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = GradientDrawable().apply {
-                setColor(Color.argb(120, 0, 0, 0))
-                cornerRadius = 16 * dp
-            }
+            background = SahlUi.roundedDrawable(hudPanel, 18 * dp, hudBorder, (1 * dp).toInt().coerceAtLeast(1))
             setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
         }
-        val sunIcon = TextView(this).apply {
-            text = "☀"
-            textSize = 13f
-            setTextColor(Color.WHITE)
-            setPadding(0, 0, (6 * dp).toInt(), 0)
+        val sunIcon = SahlUi.iconView(
+            c = this,
+            iconRes = R.drawable.ic_sun,
+            sizeDp = 16f,
+            tintColor = gold,
+            contentDesc = SahlUi.tr(this, "Exposure", "التعريض")
+        ).apply {
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = SahlUi.dp(this@MainActivity, 4f)
         }
         exposureSeek = SeekBar(this).apply {
-            layoutParams = LinearLayout.LayoutParams((130 * dp).toInt(), -2)
+            layoutParams = LinearLayout.LayoutParams((142 * dp).toInt(), -2)
+            SahlUi.styleSeekBar(this, goldAccent = true)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (fromUser) {
@@ -776,12 +916,15 @@ class MainActivity : ComponentActivity() {
         exposureContainer.addView(sunIcon)
         exposureContainer.addView(exposureSeek)
 
-        // Bottom Controls Container
+        // Bottom Controls Container (bottom nav bar inset applied dynamically)
+        val bottomBasePadH = (16 * dp).toInt()
+        val bottomBasePadTop = (8 * dp).toInt()
+        val bottomBasePadBot = (20 * dp).toInt()
         bottomContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setBackgroundColor(Color.BLACK)
-            setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (20 * dp).toInt())
+            setPadding(bottomBasePadH, bottomBasePadTop, bottomBasePadH, bottomBasePadBot)
         }
 
         // Zoom Pills (built dynamically from cameraInfo.zoomState)
@@ -795,11 +938,8 @@ class MainActivity : ComponentActivity() {
         proPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            background = GradientDrawable().apply {
-                setColor(Color.argb(185, 16, 18, 22))
-                cornerRadius = 16 * dp
-            }
-            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
+            background = SahlUi.roundedDrawable(hudPanel, 18 * dp, hudBorder, (1 * dp).toInt().coerceAtLeast(1))
+            setPadding((10 * dp).toInt(), (7 * dp).toInt(), (10 * dp).toInt(), (7 * dp).toInt())
         }
         proControlRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -809,16 +949,17 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            setPadding(0, (4 * dp).toInt(), 0, 0)
+            setPadding(0, (5 * dp).toInt(), 0, 0)
         }
         proSliderLabel = TextView(this).apply {
             textSize = 11.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            setPadding(0, 0, (8 * dp).toInt(), 0)
+            setTextColor(gold)
+            SahlUi.applyFont(this, bold = true)
+            setPadding(0, 0, (6 * dp).toInt(), 0)
         }
         proSlider = SeekBar(this).apply {
-            layoutParams = LinearLayout.LayoutParams((170 * dp).toInt(), -2)
+            layoutParams = LinearLayout.LayoutParams((176 * dp).toInt(), -2)
+            SahlUi.styleSeekBar(this, goldAccent = true)
         }
         proSliderRow.addView(proSliderLabel)
         proSliderRow.addView(proSlider)
@@ -848,8 +989,12 @@ class MainActivity : ComponentActivity() {
         fun modeTab(label: String, video: Boolean): TextView = TextView(this).apply {
             text = label
             textSize = 14f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding((16 * dp).toInt(), (6 * dp).toInt(), (16 * dp).toInt(), (6 * dp).toInt())
+            SahlUi.applyFont(this, bold = true)
+            setPadding((18 * dp).toInt(), (6 * dp).toInt(), (18 * dp).toInt(), (6 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                marginStart = (4 * dp).toInt()
+                marginEnd = (4 * dp).toInt()
+            }
             setOnClickListener {
                 if (isRecording || isVideoMode == video) return@setOnClickListener
                 if (video && !hasAudioPermission()) {
@@ -894,9 +1039,10 @@ class MainActivity : ComponentActivity() {
             scaleType = ImageView.ScaleType.CENTER_CROP
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.argb(140, 50, 50, 50))
-                setStroke((2 * dp).toInt(), Color.WHITE)
+                setColor(hudScrim)
+                setStroke((2 * dp).toInt(), gold)
             }
+            contentDescription = SahlUi.tr(this@MainActivity, "Open gallery", "فتح المعرض")
             clipToOutline = true
             visibility = if (isExternalImageIntent || isExternalVideoIntent) View.INVISIBLE else View.VISIBLE
             setOnClickListener { openLastMedia() }
@@ -914,6 +1060,7 @@ class MainActivity : ComponentActivity() {
                 setColor(Color.TRANSPARENT)
                 setStroke((4 * dp).toInt(), Color.WHITE)
             }
+            contentDescription = getString(R.string.photo)
         }
         shutterInner = View(this).apply {
             background = GradientDrawable().apply {
@@ -944,70 +1091,60 @@ class MainActivity : ComponentActivity() {
         val rightSlot = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
-        btnFlip = TextView(this).apply {
-            text = "↺"
-            textSize = 24f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.argb(140, 50, 50, 50))
-            }
-            setOnClickListener {
-                if (!isRecording) {
-                    cameraEngine.flipCamera(
-                        prefs.photoMode,
-                        prefs.videoResolution,
-                        prefs.flashMode,
-                        prefs.aspectRatio,
-                        prefs.videoStabilization,
-                        prefs.videoFps60
-                    )
-                    refreshTopBarLabels()
-                }
-            }
-        }
-        btnPauseResume = TextView(this).apply {
-            visibility = View.GONE
-            text = "⏸"
-            textSize = 20f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.argb(180, 50, 50, 50))
-            }
-            setOnClickListener { cameraEngine.togglePauseRecording(isPaused) }
-        }
-        btnVideoSnapshot = TextView(this).apply {
-            visibility = View.GONE
-            text = "📷"
-            textSize = 18f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.argb(180, 50, 50, 50))
-            }
-            setOnClickListener {
-                val loc = if (prefs.saveLocation) getLastKnownLocation() else null
-                overlayView.triggerShutterBlink()
-                shutterAudio.playShutter(prefs.shutterSound)
-                cameraEngine.takeVideoSnapshot(
-                    folder = prefs.saveFolder,
-                    mirrorFront = prefs.mirrorFront,
-                    location = loc,
-                    stripMetadata = prefs.stripMetadata,
-                    onSaved = { uri ->
-                        updateThumbnailFromUri(uri, false)
-                        Toast.makeText(this@MainActivity, getString(R.string.saved_photo), Toast.LENGTH_SHORT).show()
-                    },
-                    onFailed = { msg ->
-                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
-                    }
+        btnFlip = circleIconButton(
+            iconRes = R.drawable.ic_flip_camera,
+            sizeDp = 48f,
+            iconSizeDp = 24f,
+            contentDesc = SahlUi.tr(this, "Switch camera", "تبديل الكاميرا")
+        ) {
+            if (!isRecording) {
+                cameraEngine.flipCamera(
+                    prefs.photoMode,
+                    prefs.videoResolution,
+                    prefs.flashMode,
+                    prefs.aspectRatio,
+                    prefs.videoStabilization,
+                    prefs.videoFps60
                 )
+                refreshTopBarLabels()
             }
+        }.first
+
+        val pausePair = circleIconButton(
+            iconRes = R.drawable.ic_pause,
+            sizeDp = 48f,
+            iconSizeDp = 22f,
+            contentDesc = SahlUi.tr(this, "Pause recording", "إيقاف التسجيل مؤقتًا")
+        ) {
+            cameraEngine.togglePauseRecording(isPaused)
         }
+        btnPauseResume = pausePair.first.apply { visibility = View.GONE }
+        btnPauseResumeIcon = pausePair.second
+
+        btnVideoSnapshot = circleIconButton(
+            iconRes = R.drawable.ic_camera_snapshot,
+            sizeDp = 44f,
+            iconSizeDp = 20f,
+            contentDesc = SahlUi.tr(this, "Take photo snapshot", "التقاط صورة أثناء الفيديو")
+        ) {
+            val loc = if (prefs.saveLocation) getLastKnownLocation() else null
+            overlayView.triggerShutterBlink()
+            shutterAudio.playShutter(prefs.shutterSound)
+            cameraEngine.takeVideoSnapshot(
+                folder = prefs.saveFolder,
+                mirrorFront = prefs.mirrorFront,
+                location = loc,
+                stripMetadata = prefs.stripMetadata,
+                onSaved = { uri ->
+                    updateThumbnailFromUri(uri, false)
+                    Toast.makeText(this@MainActivity, getString(R.string.saved_photo), Toast.LENGTH_SHORT).show()
+                },
+                onFailed = { msg ->
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                }
+            )
+        }.first.apply { visibility = View.GONE }
+
         rightSlot.addView(btnFlip, FrameLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt(), Gravity.CENTER))
         rightSlot.addView(btnPauseResume, FrameLayout.LayoutParams((48 * dp).toInt(), (48 * dp).toInt(), Gravity.CENTER))
         rightSlot.addView(btnVideoSnapshot, FrameLayout.LayoutParams((44 * dp).toInt(), (44 * dp).toInt(), Gravity.END or Gravity.CENTER_VERTICAL))
@@ -1020,30 +1157,69 @@ class MainActivity : ComponentActivity() {
         mainColumn.addView(bottomContainer, LinearLayout.LayoutParams(-1, 0, 1f))
 
         // Permission Overlay
+        val permPad = (32 * dp).toInt()
         permissionOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#111315"))
-            setPadding((32 * dp).toInt(), (32 * dp).toInt(), (32 * dp).toInt(), (32 * dp).toInt())
+            setBackgroundColor(SahlUi.color(this@MainActivity, R.color.sahl_surface))
+            setPadding(permPad, permPad, permPad, permPad)
             visibility = View.GONE
         }
         permissionOverlay.addView(TextView(this).apply {
             text = getString(R.string.permission_needed)
             textSize = 16f
-            setTextColor(Color.WHITE)
+            setTextColor(SahlUi.color(this@MainActivity, R.color.sahl_text_primary))
+            SahlUi.applyFont(this)
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, (16 * dp).toInt())
+            setPadding(0, 0, 0, (18 * dp).toInt())
         })
-        permissionOverlay.addView(Button(this).apply {
-            text = getString(R.string.grant_permission)
-            setBackgroundColor(accent)
-            setTextColor(Color.WHITE)
-            setOnClickListener { requestNeededPermissions() }
-        })
+        permissionOverlay.addView(
+            SahlUi.pillButton(this, getString(R.string.grant_permission), SahlUi.PillStyle.PRIMARY) {
+                requestNeededPermissions()
+            }
+        )
         root.addView(permissionOverlay, FrameLayout.LayoutParams(-1, -1))
         root.addView(screenFlashOverlay, FrameLayout.LayoutParams(-1, -1))
 
+        // Cutout-safe top insets + navigation bar bottom insets
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val topSafe = insets.getInsets(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout())
+            val navSafe = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            val sideLeft = maxOf(topSafe.left, navSafe.left)
+            val sideRight = maxOf(topSafe.right, navSafe.right)
+
+            topScroll.setPadding(sideLeft, topSafe.top, sideRight, 0)
+            bottomContainer.setPadding(
+                bottomBasePadH + sideLeft,
+                bottomBasePadTop,
+                bottomBasePadH + sideRight,
+                bottomBasePadBot + navSafe.bottom
+            )
+            permissionOverlay.setPadding(
+                permPad + sideLeft,
+                permPad + topSafe.top,
+                permPad + sideRight,
+                permPad + navSafe.bottom
+            )
+
+            val badgeTop = topSafe.top + SahlUi.dp(this@MainActivity, 56f)
+            (recordingBadgeContainer.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                if (lp.topMargin != badgeTop) {
+                    lp.topMargin = badgeTop
+                    recordingBadgeContainer.layoutParams = lp
+                }
+            }
+            (burstBadge.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                if (lp.topMargin != badgeTop) {
+                    lp.topMargin = badgeTop
+                    burstBadge.layoutParams = lp
+                }
+            }
+            insets
+        }
+
         setContentView(root)
+        ViewCompat.requestApplyInsets(root)
         refreshTopBarLabels()
         refreshModeTabs()
     }
@@ -1061,63 +1237,86 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refreshTopBarLabels() {
-        btnFlash.text = when {
-            isVideoMode && prefs.flashMode == 1 -> "⚡ ${getString(R.string.flash_torch)}"
-            prefs.flashMode == 1 -> "⚡ ${getString(R.string.flash_on)}"
-            prefs.flashMode == 2 -> "⚡ ${getString(R.string.flash_off)}"
-            else -> "⚡ ${getString(R.string.flash_auto)}"
+        val flashIconRes: Int
+        val flashLabel: String
+        val flashActive: Boolean
+        when {
+            isVideoMode && prefs.flashMode == 1 -> {
+                flashIconRes = R.drawable.ic_torch
+                flashLabel = getString(R.string.flash_torch)
+                flashActive = true
+            }
+            prefs.flashMode == 1 -> {
+                flashIconRes = R.drawable.ic_flash_on
+                flashLabel = getString(R.string.flash_on)
+                flashActive = true
+            }
+            prefs.flashMode == 2 -> {
+                flashIconRes = R.drawable.ic_flash_off
+                flashLabel = getString(R.string.flash_off)
+                flashActive = false
+            }
+            else -> {
+                flashIconRes = R.drawable.ic_flash_auto
+                flashLabel = getString(R.string.flash_auto)
+                flashActive = false
+            }
         }
+        btnFlash.icon?.setImageResource(flashIconRes)
+        btnFlash.label?.text = flashLabel
+        btnFlash.container.contentDescription = flashLabel
+        styleHudPill(btnFlash, active = flashActive)
+
         val isBack = !::cameraEngine.isInitialized || cameraEngine.lensFacing == CameraSelector.LENS_FACING_BACK
         val torchOn = ::cameraEngine.isInitialized && cameraEngine.isTorchOn
-        btnTorch.visibility = if (isBack) View.VISIBLE else View.GONE
-        btnTorch.background = GradientDrawable().apply {
-            setColor(if (torchOn) 0xFF0E6B4E.toInt() else 0x88222222.toInt())
-            cornerRadius = resources.displayMetrics.density * 16f
-        }
-        btnAspect.visibility = if (isVideoMode) View.GONE else View.VISIBLE
-        btnAspect.text = prefs.aspectRatio.label
-        btnQuality.visibility = if (isVideoMode) View.GONE else View.VISIBLE
-        btnTimer.visibility = if (isVideoMode) View.GONE else View.VISIBLE
-        btnPro.visibility = if (!isVideoMode && proCaps.hasAnyManual) View.VISIBLE else View.GONE
-        btnPro.background = GradientDrawable().apply {
-            setColor(if (proState.enabled) 0xFF0E6B4E.toInt() else 0xB4202020.toInt())
-            cornerRadius = resources.displayMetrics.density * 16f
-        }
-        btnCleanExif.background = GradientDrawable().apply {
-            setColor(if (prefs.stripMetadata) 0xFF0E6B4E.toInt() else 0xB4202020.toInt())
-            cornerRadius = resources.displayMetrics.density * 16f
-        }
-        btnStab.visibility = if (isVideoMode && ::cameraEngine.isInitialized && cameraEngine.supportsVideoStabilization) View.VISIBLE else View.GONE
-        btnStab.background = GradientDrawable().apply {
-            setColor(if (prefs.videoStabilization) 0xFF0E6B4E.toInt() else 0xB4202020.toInt())
-            cornerRadius = resources.displayMetrics.density * 16f
-        }
-        btnFps.visibility = if (isVideoMode && ::cameraEngine.isInitialized && cameraEngine.supportsVideo60Fps) View.VISIBLE else View.GONE
-        btnFps.text = if (prefs.videoFps60) "60" else "30"
-        btnFps.background = GradientDrawable().apply {
-            setColor(if (prefs.videoFps60) 0xFF0E6B4E.toInt() else 0xB4202020.toInt())
-            cornerRadius = resources.displayMetrics.density * 16f
-        }
-        btnQrHistory.visibility = if (isVideoMode) View.GONE else View.VISIBLE
+        btnTorch.container.visibility = if (isBack) View.VISIBLE else View.GONE
+        styleHudPill(btnTorch, active = torchOn)
 
-        btnQuality.text = when (prefs.photoMode) {
+        btnAspect.container.visibility = if (isVideoMode) View.GONE else View.VISIBLE
+        btnAspect.label?.text = prefs.aspectRatio.label
+        styleHudPill(btnAspect, active = false)
+
+        btnQuality.container.visibility = if (isVideoMode) View.GONE else View.VISIBLE
+        btnQuality.label?.text = when (prefs.photoMode) {
             PhotoQualityMode.FAST -> getString(R.string.mode_fast)
             PhotoQualityMode.QUALITY -> getString(R.string.mode_quality)
             PhotoQualityMode.HDR -> getString(R.string.mode_hdr)
             PhotoQualityMode.NIGHT -> getString(R.string.mode_night)
         }
-        btnTimer.text = when (prefs.timerSeconds) {
-            3 -> "⏱ ${getString(R.string.timer_3s)}"
-            10 -> "⏱ ${getString(R.string.timer_10s)}"
-            else -> "⏱ ${getString(R.string.timer_off)}"
+        styleHudPill(btnQuality, active = prefs.photoMode == PhotoQualityMode.HDR || prefs.photoMode == PhotoQualityMode.NIGHT)
+
+        btnTimer.container.visibility = if (isVideoMode) View.GONE else View.VISIBLE
+        val timerLabel = when (prefs.timerSeconds) {
+            3 -> getString(R.string.timer_3s)
+            10 -> getString(R.string.timer_10s)
+            else -> getString(R.string.timer_off)
         }
+        btnTimer.label?.text = timerLabel
+        btnTimer.container.contentDescription = timerLabel
+        styleHudPill(btnTimer, active = prefs.timerSeconds > 0)
+
+        btnPro.container.visibility = if (!isVideoMode && proCaps.hasAnyManual) View.VISIBLE else View.GONE
+        styleHudPill(btnPro, active = proState.enabled)
+
+        styleHudPill(btnCleanExif, active = prefs.stripMetadata)
+
+        btnStab.container.visibility = if (isVideoMode && ::cameraEngine.isInitialized && cameraEngine.supportsVideoStabilization) View.VISIBLE else View.GONE
+        styleHudPill(btnStab, active = prefs.videoStabilization)
+
+        btnFps.container.visibility = if (isVideoMode && ::cameraEngine.isInitialized && cameraEngine.supportsVideo60Fps) View.VISIBLE else View.GONE
+        btnFps.label?.text = if (prefs.videoFps60) "60" else "30"
+        styleHudPill(btnFps, active = prefs.videoFps60)
+
+        btnQrHistory.container.visibility = if (isVideoMode) View.GONE else View.VISIBLE
+        styleHudPill(btnQrHistory, active = false)
+        styleHudPill(btnSettings, active = false)
     }
 
     private fun showQrBanner(text: String) {
         runOnUiThread {
             if (isFinishing || isDestroyed || !::qrBanner.isInitialized) return@runOnUiThread
             lastQrText = text
-            qrBanner.text = "🔍 ${QrDecoder.parseQrSummary(text)}"
+            qrBannerText.text = QrDecoder.parseQrSummary(text)
             qrBanner.visibility = View.VISIBLE
             qrBanner.removeCallbacks(hideQrRunnable)
             qrBanner.postDelayed(hideQrRunnable, 4000L)
@@ -1148,12 +1347,12 @@ class MainActivity : ComponentActivity() {
 
         when (parsed.type) {
             QrDecoder.Companion.QrType.URL -> {
-                actions.add("🌐 ${getString(R.string.qr_open)}" to {
+                actions.add(getString(R.string.qr_open) to {
                     try {
                         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(parsed.raw)))
                     } catch (_: Exception) {}
                 })
-                actions.add("🛡️ ${getString(R.string.qr_check_sahl)}" to {
+                actions.add(getString(R.string.qr_check_sahl) to {
                     try {
                         val intent = Intent().apply {
                             setClassName("com.sahl.tools", "com.sahl.tools.LinkActivity")
@@ -1167,58 +1366,58 @@ class MainActivity : ComponentActivity() {
             }
             QrDecoder.Companion.QrType.WIFI -> {
                 if (!parsed.wifiSsid.isNullOrBlank()) {
-                    actions.add("📶 ${getString(R.string.qr_wifi_connect)}" to {
+                    actions.add(getString(R.string.qr_wifi_connect) to {
                         connectToWifi(parsed)
                     })
                 }
                 if (!parsed.wifiPassword.isNullOrEmpty()) {
-                    actions.add("🔑 ${getString(R.string.qr_copy_password)}" to {
+                    actions.add(getString(R.string.qr_copy_password) to {
                         val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(ClipData.newPlainText("Wi-Fi Password", parsed.wifiPassword))
                         Toast.makeText(this, getString(R.string.qr_copied), Toast.LENGTH_SHORT).show()
                     })
                 }
-                actions.add("⚙ ${getString(R.string.qr_wifi_settings)}" to {
+                actions.add(getString(R.string.qr_wifi_settings) to {
                     try {
                         startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
                     } catch (_: Exception) {}
                 })
             }
             QrDecoder.Companion.QrType.CONTACT -> {
-                actions.add("👤 ${getString(R.string.qr_add_contact)}" to {
+                actions.add(getString(R.string.qr_add_contact) to {
                     addContactFromQr(parsed.contact)
                 })
             }
             QrDecoder.Companion.QrType.TEL -> {
-                actions.add("📞 ${getString(R.string.qr_call)}" to {
+                actions.add(getString(R.string.qr_call) to {
                     try {
                         startActivity(Intent(Intent.ACTION_DIAL, Uri.parse(parsed.raw)))
                     } catch (_: Exception) {}
                 })
             }
             QrDecoder.Companion.QrType.MAILTO -> {
-                actions.add("✉️ ${getString(R.string.qr_email)}" to {
+                actions.add(getString(R.string.qr_email) to {
                     try {
                         startActivity(Intent(Intent.ACTION_SENDTO, Uri.parse(parsed.raw)))
                     } catch (_: Exception) {}
                 })
             }
             QrDecoder.Companion.QrType.SMS -> {
-                actions.add("💬 ${getString(R.string.qr_sms)}" to {
+                actions.add(getString(R.string.qr_sms) to {
                     try {
                         startActivity(Intent(Intent.ACTION_SENDTO, Uri.parse(parsed.raw)))
                     } catch (_: Exception) {}
                 })
             }
             QrDecoder.Companion.QrType.GEO -> {
-                actions.add("📍 ${getString(R.string.qr_maps)}" to {
+                actions.add(getString(R.string.qr_maps) to {
                     try {
                         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(parsed.raw)))
                     } catch (_: Exception) {}
                 })
             }
             QrDecoder.Companion.QrType.TEXT -> {
-                actions.add("🔍 ${getString(R.string.qr_search_web)}" to {
+                actions.add(getString(R.string.qr_search_web) to {
                     try {
                         val q = Uri.encode(parsed.raw)
                         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=$q")))
@@ -1227,74 +1426,71 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        actions.add("📋 ${getString(R.string.qr_copy)}" to {
+        actions.add(getString(R.string.qr_copy) to {
             val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("QR", parsed.raw))
             Toast.makeText(this, getString(R.string.qr_copied), Toast.LENGTH_SHORT).show()
         })
-        actions.add("📤 ${getString(R.string.qr_share)}" to {
+        actions.add(getString(R.string.qr_share) to {
             val share = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_TEXT, parsed.raw)
             }
             startActivity(Intent.createChooser(share, null))
         })
-        actions.add("🕒 ${getString(R.string.qr_history)}" to {
+        actions.add(getString(R.string.qr_history) to {
             showQrHistoryDialog()
         })
 
-        val dp = resources.displayMetrics.density
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (4 * dp).toInt())
         }
         val contentView = TextView(this).apply {
             this.text = parsed.raw
             textSize = 14f
+            setTextColor(SahlUi.color(this@MainActivity, R.color.sahl_text_secondary))
+            SahlUi.applyFont(this)
             setTextIsSelectable(true)
-            setPadding(0, 0, 0, (12 * dp).toInt())
+            setPadding(0, 0, 0, SahlUi.dp(this@MainActivity, 12f))
         }
         container.addView(contentView)
 
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(getString(R.string.qr_detected))
-            .setView(container)
-            .setNegativeButton(android.R.string.cancel, null)
-            .create()
-
+        lateinit var dialog: android.app.Dialog
         actions.forEachIndexed { idx, (label, action) ->
-            val btn = TextView(this).apply {
-                this.text = label
-                textSize = 15f
-                setTextColor(Color.WHITE)
-                setTypeface(typeface, Typeface.BOLD)
-                setPadding((14 * dp).toInt(), (11 * dp).toInt(), (14 * dp).toInt(), (11 * dp).toInt())
-                background = GradientDrawable().apply {
-                    setColor(if (idx == 0) 0xFF0E6B4E.toInt() else 0xFF2B2E33.toInt())
-                    cornerRadius = 12 * dp
-                }
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
-                    topMargin = (8 * dp).toInt()
-                }
-                setOnClickListener {
-                    dialog.dismiss()
-                    action.invoke()
-                }
+            val style = if (idx == 0) SahlUi.PillStyle.PRIMARY else SahlUi.PillStyle.TONAL
+            val btn = SahlUi.pillButton(this, label, style) {
+                dialog.dismiss()
+                action.invoke()
             }
-            container.addView(btn)
+            container.addView(
+                btn,
+                LinearLayout.LayoutParams(-1, -2).apply {
+                    topMargin = SahlUi.dp(this@MainActivity, 8f)
+                }
+            )
         }
 
-        dialog.show()
+        dialog = SahlUi.sahlAlertDialog(
+            c = this,
+            title = getString(R.string.qr_detected),
+            customView = container,
+            negativeText = getString(android.R.string.cancel)
+        )
     }
 
     private fun refreshModeTabs() {
-        val accent = Color.parseColor("#0E6B4E")
-        tabPhoto.setTextColor(if (!isVideoMode) Color.WHITE else Color.argb(150, 255, 255, 255))
-        tabVideo.setTextColor(if (isVideoMode) Color.WHITE else Color.argb(150, 255, 255, 255))
-        tabPhoto.background = if (!isVideoMode) GradientDrawable().apply { setColor(accent); cornerRadius = 40f } else null
-        tabVideo.background = if (isVideoMode) GradientDrawable().apply { setColor(accent); cornerRadius = 40f } else null
+        val emerald = SahlUi.color(this, R.color.sahl_hud_emerald)
+        val gold = SahlUi.color(this, R.color.sahl_gold)
+        val strokePx = SahlUi.dp(this, 1.25f).coerceAtLeast(1)
+        val radiusPx = SahlUi.dpF(this, 20f)
 
-        (shutterInner.background as? GradientDrawable)?.setColor(if (isVideoMode) Color.parseColor("#E53935") else Color.WHITE)
+        tabPhoto.setTextColor(if (!isVideoMode) gold else Color.argb(165, 255, 255, 255))
+        tabVideo.setTextColor(if (isVideoMode) gold else Color.argb(165, 255, 255, 255))
+        tabPhoto.background = if (!isVideoMode) SahlUi.roundedDrawable(emerald, radiusPx, gold, strokePx) else null
+        tabVideo.background = if (isVideoMode) SahlUi.roundedDrawable(emerald, radiusPx, gold, strokePx) else null
+
+        val danger = SahlUi.color(this, R.color.sahl_danger)
+        (shutterInner.background as? GradientDrawable)?.setColor(if (isVideoMode) danger else Color.WHITE)
 
         val screenW = resources.displayMetrics.widthPixels
         if (isVideoMode) {
@@ -1349,14 +1545,10 @@ class MainActivity : ComponentActivity() {
                 val pill = TextView(this).apply {
                     text = preset.label
                     textSize = 12f
-                    typeface = Typeface.DEFAULT_BOLD
+                    SahlUi.applyFont(this, bold = true)
                     setTextColor(Color.WHITE)
                     gravity = Gravity.CENTER
-                    background = GradientDrawable().apply {
-                        setColor(Color.argb(140, 35, 35, 35))
-                        cornerRadius = 16 * dp
-                    }
-                    setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+                    setPadding((11 * dp).toInt(), (5 * dp).toInt(), (11 * dp).toInt(), (5 * dp).toInt())
                     layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
                         marginStart = (4 * dp).toInt()
                         marginEnd = (4 * dp).toInt()
@@ -1376,19 +1568,32 @@ class MainActivity : ComponentActivity() {
 
     private fun updateZoomPills(currentZoom: Float) {
         if (zoomPresets.isEmpty() || zoomPillViews.size != zoomPresets.size) return
-        val accent = Color.parseColor("#0E6B4E")
-        val activeBg = Color.argb(220, Color.red(accent), Color.green(accent), Color.blue(accent))
-        val idleBg = Color.argb(140, 35, 35, 35)
+        val activeBg = SahlUi.color(this, R.color.sahl_hud_emerald)
+        val idleBg = SahlUi.color(this, R.color.sahl_hud_scrim)
+        val gold = SahlUi.color(this, R.color.sahl_gold)
+        val border = SahlUi.color(this, R.color.sahl_hud_border)
+        val radiusPx = SahlUi.dpF(this, 16f)
+        val activeStroke = SahlUi.dp(this, 1.25f).coerceAtLeast(1)
+        val idleStroke = SahlUi.dp(this, 0.75f).coerceAtLeast(1)
+
         val safeZoom = currentZoom.coerceAtLeast(0.01f)
         val activeIdx = zoomPresets.indices.minByOrNull { idx ->
             abs(ln(safeZoom.toDouble()) - ln(zoomPresets[idx].ratio.coerceAtLeast(0.01f).toDouble()))
         } ?: 0
         for (i in zoomPillViews.indices) {
-            (zoomPillViews[i].background as? GradientDrawable)?.setColor(if (i == activeIdx) activeBg else idleBg)
+            val active = i == activeIdx
+            zoomPillViews[i].background = SahlUi.roundedDrawable(
+                fillColor = if (active) activeBg else idleBg,
+                radiusPx = radiusPx,
+                strokeColor = if (active) gold else border,
+                strokeWidthPx = if (active) activeStroke else idleStroke
+            )
+            zoomPillViews[i].setTextColor(if (active) gold else Color.WHITE)
         }
     }
 
     private fun updateRecordingUi(durationSec: Long, audioAmplitude: Double = 0.0) {
+        val danger = SahlUi.color(this, R.color.sahl_danger)
         if (isRecording) {
             recordingBadgeContainer.visibility = View.VISIBLE
             val mins = durationSec / 60
@@ -1397,13 +1602,18 @@ class MainActivity : ComponentActivity() {
             micMeterView.setAmplitude(if (isPaused) 0.0 else audioAmplitude)
             btnFlip.visibility = View.GONE
             btnPauseResume.visibility = View.VISIBLE
-            btnPauseResume.text = if (isPaused) "▶" else "⏸"
+            btnPauseResumeIcon.setImageResource(if (isPaused) R.drawable.ic_play else R.drawable.ic_pause)
+            btnPauseResume.contentDescription = if (isPaused) {
+                SahlUi.tr(this, "Resume recording", "استئناف التسجيل")
+            } else {
+                SahlUi.tr(this, "Pause recording", "إيقاف التسجيل مؤقتًا")
+            }
             btnVideoSnapshot.visibility = if (::cameraEngine.isInitialized && cameraEngine.canTakeVideoSnapshot) View.VISIBLE else View.GONE
             topBar.visibility = View.INVISIBLE
             (shutterInner.background as? GradientDrawable)?.apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = 14f
-                setColor(Color.parseColor("#E53935"))
+                setColor(danger)
             }
         } else {
             recordingBadgeContainer.visibility = View.GONE
@@ -1414,7 +1624,7 @@ class MainActivity : ComponentActivity() {
             topBar.visibility = View.VISIBLE
             (shutterInner.background as? GradientDrawable)?.apply {
                 shape = GradientDrawable.OVAL
-                setColor(if (isVideoMode) Color.parseColor("#E53935") else Color.WHITE)
+                setColor(if (isVideoMode) danger else Color.WHITE)
             }
         }
     }
@@ -1717,38 +1927,44 @@ class MainActivity : ComponentActivity() {
 
     private fun showQrHistoryDialog() {
         val entries = qrHistory.getAll()
-        val dp = resources.displayMetrics.density
         if (entries.isEmpty()) {
-            AlertDialog.Builder(this)
-                .setTitle(R.string.qr_history)
-                .setMessage(R.string.qr_history_empty)
-                .setPositiveButton(android.R.string.ok, null)
-                .show()
+            SahlUi.sahlAlertDialog(
+                c = this,
+                title = getString(R.string.qr_history),
+                message = getString(R.string.qr_history_empty),
+                positiveText = getString(android.R.string.ok)
+            )
             return
         }
+        val surfaceElevated = SahlUi.color(this, R.color.sahl_surface_elevated)
+        val outline = SahlUi.color(this, R.color.sahl_outline)
+        val textPrimary = SahlUi.color(this, R.color.sahl_text_primary)
         val list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (8 * dp).toInt())
         }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(R.string.qr_history)
-            .setView(ScrollView(this).apply { addView(list) })
-            .setNeutralButton(R.string.qr_history_clear) { _, _ ->
-                qrHistory.clear()
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .create()
-
+        lateinit var dialog: android.app.Dialog
         for (e in entries) {
             val row = TextView(this).apply {
                 text = "${e.type} · ${e.summary}"
                 textSize = 14f
-                setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), (10 * dp).toInt())
-                background = GradientDrawable().apply {
-                    setColor(0x18888888)
-                    cornerRadius = 10 * dp
+                setTextColor(textPrimary)
+                SahlUi.applyFont(this)
+                setPadding(
+                    SahlUi.dp(this@MainActivity, 12f),
+                    SahlUi.dp(this@MainActivity, 11f),
+                    SahlUi.dp(this@MainActivity, 12f),
+                    SahlUi.dp(this@MainActivity, 11f)
+                )
+                background = SahlUi.rippleDrawable(
+                    c = this@MainActivity,
+                    fillColor = surfaceElevated,
+                    radiusDp = 12f,
+                    strokeColor = outline,
+                    strokeWidthDp = 0.75f
+                )
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                    bottomMargin = SahlUi.dp(this@MainActivity, 6f)
                 }
-                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = (6 * dp).toInt() }
                 setOnClickListener {
                     dialog.dismiss()
                     showQrDialog(e.raw)
@@ -1756,23 +1972,38 @@ class MainActivity : ComponentActivity() {
             }
             list.addView(row)
         }
-        dialog.show()
+        dialog = SahlUi.sahlAlertDialog(
+            c = this,
+            title = getString(R.string.qr_history),
+            customView = list,
+            neutralText = getString(R.string.qr_history_clear),
+            onNeutral = { qrHistory.clear() },
+            negativeText = getString(android.R.string.cancel)
+        )
     }
 
     private fun rebuildProControls() {
         if (!::proControlRow.isInitialized) return
         proControlRow.removeAllViews()
         val dp = resources.displayMetrics.density
+        val activeBg = SahlUi.color(this, R.color.sahl_hud_emerald)
+        val idleBg = SahlUi.color(this, R.color.sahl_hud_chip_idle)
+        val gold = SahlUi.color(this, R.color.sahl_gold)
+        val border = SahlUi.color(this, R.color.sahl_hud_border)
+
         fun proChip(label: String, active: Boolean, onClick: () -> Unit): TextView = TextView(this).apply {
             text = label
             textSize = 11.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
+            SahlUi.applyFont(this, bold = true)
+            setTextColor(if (active) gold else Color.WHITE)
             setPadding((9 * dp).toInt(), (5 * dp).toInt(), (9 * dp).toInt(), (5 * dp).toInt())
-            background = GradientDrawable().apply {
-                setColor(if (active) 0xFF0E6B4E.toInt() else 0xAA2B2E33.toInt())
-                cornerRadius = 12 * dp
-            }
+            background = SahlUi.rippleDrawable(
+                c = this@MainActivity,
+                fillColor = if (active) activeBg else idleBg,
+                radiusDp = 12f,
+                strokeColor = if (active) gold else border,
+                strokeWidthDp = if (active) 1.25f else 0.75f
+            )
             layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = (5 * dp).toInt() }
             setOnClickListener { onClick() }
         }
@@ -2011,10 +2242,13 @@ class MainActivity : ComponentActivity() {
         val strip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val thumbViews = mutableListOf<FrameLayout>()
 
+        val gold = SahlUi.color(this, R.color.sahl_gold)
+        val hudEmerald = SahlUi.color(this, R.color.sahl_hud_emerald)
+
         fun refreshBorders() {
             thumbViews.forEachIndexed { i, box ->
                 box.background = GradientDrawable().apply {
-                    setStroke((3 * dp).toInt(), if (i == selectedIdx) 0xFF0E6B4E.toInt() else Color.TRANSPARENT)
+                    setStroke((3 * dp).toInt(), if (i == selectedIdx) gold else Color.TRANSPARENT)
                     cornerRadius = 8 * dp
                 }
             }
@@ -2039,9 +2273,9 @@ class MainActivity : ComponentActivity() {
                 val badge = TextView(this).apply {
                     text = getString(R.string.burst_best_badge)
                     textSize = 9.5f
-                    typeface = Typeface.DEFAULT_BOLD
+                    SahlUi.applyFont(this, bold = true)
                     setTextColor(Color.WHITE)
-                    setBackgroundColor(0xCC0E6B4E.toInt())
+                    setBackgroundColor(hudEmerald)
                     setPadding((4 * dp).toInt(), (1 * dp).toInt(), (4 * dp).toInt(), (1 * dp).toInt())
                 }
                 box.addView(badge, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
@@ -2053,7 +2287,6 @@ class MainActivity : ComponentActivity() {
 
         val rootView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((14 * dp).toInt(), (10 * dp).toInt(), (14 * dp).toInt(), (6 * dp).toInt())
             addView(previewImg)
             addView(HorizontalScrollView(this@MainActivity).apply { addView(strip) })
         }
@@ -2097,26 +2330,27 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        AlertDialog.Builder(this)
-            .setTitle(R.string.burst_review_title)
-            .setView(rootView)
-            .setPositiveButton(R.string.burst_keep_best) { _, _ ->
-                saveFrames(listOf(frames[selectedIdx]))
-            }
-            .setNeutralButton(R.string.burst_keep_all) { _, _ ->
-                saveFrames(frames)
-            }
-            .setNegativeButton(R.string.burst_discard) { _, _ ->
-                cleanupThisSession()
-            }
-            .setOnCancelListener { cleanupThisSession() }
-            .show()
+        SahlUi.sahlAlertDialog(
+            c = this,
+            title = getString(R.string.burst_review_title),
+            customView = rootView,
+            positiveText = getString(R.string.burst_keep_best),
+            onPositive = { saveFrames(listOf(frames[selectedIdx])) },
+            neutralText = getString(R.string.burst_keep_all),
+            onNeutral = { saveFrames(frames) },
+            negativeText = getString(R.string.burst_discard),
+            onNegative = { cleanupThisSession() },
+            onCancel = { cleanupThisSession() }
+        )
     }
 
     private class FocusRingView(context: android.content.Context) : View(context) {
         private enum class State { HIDDEN, SEARCHING, SUCCESS, FAILED, LOCKED }
 
         private val dp = resources.displayMetrics.density
+        private val successColor = SahlUi.color(context, R.color.sahl_focus_success)
+        private val failedColor = SahlUi.color(context, R.color.sahl_focus_failed)
+        private val lockedColor = SahlUi.color(context, R.color.sahl_gold)
         private var state = State.HIDDEN
         private var cx = -1f
         private var cy = -1f
@@ -2189,16 +2423,16 @@ class MainActivity : ComponentActivity() {
                     innerPaint.color = Color.argb(140, 255, 255, 255)
                 }
                 State.SUCCESS -> {
-                    outerPaint.color = Color.parseColor("#10B981")
+                    outerPaint.color = successColor
                     innerPaint.color = Color.argb(220, 255, 255, 255)
                 }
                 State.FAILED -> {
-                    outerPaint.color = Color.parseColor("#F59E0B")
+                    outerPaint.color = failedColor
                     innerPaint.color = Color.argb(180, 255, 255, 255)
                 }
                 State.LOCKED -> {
-                    outerPaint.color = Color.parseColor("#D4AF37")
-                    innerPaint.color = Color.argb(210, 212, 175, 55)
+                    outerPaint.color = lockedColor
+                    innerPaint.color = Color.argb(210, Color.red(lockedColor), Color.green(lockedColor), Color.blue(lockedColor))
                 }
                 State.HIDDEN -> return
             }

@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Sahl Emerald & Gold Brand Tokens (Light) -->
+    <color name="sahl_emerald">#0B5D4B</color>
+    <color name="sahl_emerald_dark">#084739</color>
+    <color name="sahl_emerald_container">#DFF0EA</color>
+    <color name="sahl_on_emerald">#FFFFFF</color>
+    <color name="sahl_on_emerald_container">#073B30</color>
+
+    <color name="sahl_gold">#D4AF37</color>
+    <color name="sahl_gold_text">#9E7B16</color>
+    <color name="sahl_gold_soft">#26D4AF37</color>
+
+    <!-- Warm Cream Surfaces -->
+    <color name="sahl_surface">#F7F5EE</color>
+    <color name="sahl_surface_card">#FFFFFF</color>
+    <color name="sahl_surface_elevated">#EFECE2</color>
+    <color name="sahl_surface_variant">#E7E3D7</color>
+    <color name="sahl_outline">#D8D3C4</color>
+    <color name="sahl_divider">#E6E2D6</color>
+
+    <!-- Typography -->
+    <color name="sahl_text_primary">#111C18</color>
+    <color name="sahl_text_secondary">#56635E</color>
+
+    <!-- Scrims & Camera HUD Tokens -->
+    <color name="sahl_scrim">#80000000</color>
+    <color name="sahl_hud_scrim">#B8141B19</color>
+    <color name="sahl_hud_panel">#D40F1715</color>
+    <color name="sahl_hud_emerald">#E00B5D4B</color>
+    <color name="sahl_hud_border">#33FFFFFF</color>
+    <color name="sahl_hud_chip_idle">#B41A2320</color>
+
+    <!-- Semantic & Controls -->
+    <color name="sahl_danger">#D93838</color>
+    <color name="sahl_focus_success">#10B981</color>
+    <color name="sahl_focus_failed">#F59E0B</color>
+    <color name="sahl_screen_flash_fill">#E8FFF4E0</color>
+    <color name="sahl_screen_flash_stroke">#FFFFE0B2</color>
+
+    <!-- Sahl Union & Toggles -->
+    <color name="sahl_union_badge_bg">#0B3B30</color>
+    <color name="sahl_union_badge_icon">#E2C25B</color>
+    <color name="sahl_switch_track_off">#CFCAC0</color>
+    <color name="sahl_switch_thumb_off">#FFFFFF</color>
+</resources>
