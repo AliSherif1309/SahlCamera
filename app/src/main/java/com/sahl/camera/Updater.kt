@@ -116,19 +116,26 @@ object UpdatePrompt {
     }
 
     private fun offer(a: android.app.Activity, r: Updater.Release) {
-        android.app.AlertDialog.Builder(a)
-            .setTitle(Updater.availableText(a, r))
-            .setMessage(r.notes.ifBlank { Updater.tr(a, "A new version of Sahl Camera is ready.", "إصدار جديد من كاميرا سهل جاهز.") })
-            .setPositiveButton(Updater.updateNowText(a)) { _, _ ->
+        SahlUi.sahlAlertDialog(
+            c = a,
+            title = Updater.availableText(a, r),
+            message = r.notes.ifBlank {
+                Updater.tr(a, "A new version of Sahl Camera is ready.", "إصدار جديد من كاميرا سهل جاهز.")
+            },
+            positiveText = Updater.updateNowText(a),
+            onPositive = {
                 Updater.downloadAndInstall(a, r)
                 android.widget.Toast.makeText(
                     a,
-                    Updater.tr(a, "Downloading in your browser — tap the download when it finishes to install",
-                        "جارٍ التنزيل في المتصفح — اضغط على الملف بعد انتهاء التنزيل لتثبيته"),
+                    Updater.tr(
+                        a,
+                        "Downloading in your browser — tap the download when it finishes to install",
+                        "جارٍ التنزيل في المتصفح — اضغط على الملف بعد انتهاء التنزيل لتثبيته"
+                    ),
                     android.widget.Toast.LENGTH_LONG
                 ).show()
-            }
-            .setNegativeButton(Updater.tr(a, "Later", "لاحقًا"), null)
-            .show()
+            },
+            negativeText = Updater.tr(a, "Later", "لاحقًا")
+        )
     }
 }

@@ -74,7 +74,7 @@ object SahlUnionApps {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
                 setPadding(px(6), px(4), px(10), px(4))
-                alpha = if (info != null) 1f else 0.72f
+                alpha = if (info != null) 1f else 0.85f
                 setOnClickListener {
                     if (installedPkg != null) {
                         try { pm.getLaunchIntentForPackage(installedPkg)?.let { c.startActivity(it) } } catch (_: Exception) { }
@@ -87,21 +87,29 @@ object SahlUnionApps {
             if (info != null) {
                 item.addView(ImageView(c).apply {
                     setImageDrawable(pm.getApplicationIcon(info))
+                    contentDescription = pm.getApplicationLabel(info)
                     layoutParams = LinearLayout.LayoutParams(px(44), px(44))
                 })
             } else {
+                val badgeBg = SahlUi.color(c, R.color.sahl_union_badge_bg)
+                val badgeBorder = SahlUi.color(c, R.color.sahl_gold)
+                val badgeIcon = SahlUi.color(c, R.color.sahl_union_badge_icon)
                 val badge = FrameLayout(c).apply {
                     background = GradientDrawable().apply {
-                        setColor(0xFF0B3B30.toInt())
+                        setColor(badgeBg)
                         cornerRadius = px(12).toFloat()
-                        setStroke(px(1), 0xFFD4AF37.toInt())
+                        setStroke(px(1).coerceAtLeast(1), badgeBorder)
                     }
-                    addView(TextView(c).apply {
-                        text = "⬇"
-                        textSize = 17f
-                        setTextColor(0xFFF5C84C.toInt())
-                        gravity = Gravity.CENTER
-                    }, FrameLayout.LayoutParams(-1, -1))
+                    addView(
+                        SahlUi.iconView(
+                            c = c,
+                            iconRes = R.drawable.ic_download,
+                            sizeDp = 20f,
+                            tintColor = badgeIcon,
+                            contentDesc = if (ar) "تحميل ${app.ar}" else "Download Sahl ${app.en}"
+                        ),
+                        FrameLayout.LayoutParams(px(20), px(20), Gravity.CENTER)
+                    )
                 }
                 item.addView(badge, LinearLayout.LayoutParams(px(44), px(44)))
             }
@@ -115,6 +123,7 @@ object SahlUnionApps {
                 text = label
                 textSize = 11f
                 setTextColor(if (info != null) textColor else Color.argb(190, Color.red(textColor), Color.green(textColor), Color.blue(textColor)))
+                SahlUi.applyFont(this)
                 maxLines = 1
                 gravity = Gravity.CENTER
                 setPadding(0, px(4), 0, 0)

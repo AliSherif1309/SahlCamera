@@ -1,273 +1,342 @@
 package com.sahl.camera
 
 import android.Manifest
-import android.app.Activity
-import android.app.AlertDialog
 import android.content.pm.PackageManager
-import android.content.res.Configuration
 import android.graphics.Color
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.Gravity
-import android.view.View
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 
-class SettingsActivity : Activity() {
+class SettingsActivity : ComponentActivity() {
     private lateinit var prefs: Prefs
-    private var dark = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT)
+        )
         SahlCore.catchCrashes(this)
         prefs = Prefs(this)
-        dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
-        val bg = if (dark) Color.parseColor("#0B110F") else Color.parseColor("#F7F5EE")
-        val cardBg = if (dark) Color.parseColor("#131C19") else Color.WHITE
-        val textPrimary = if (dark) Color.WHITE else Color.parseColor("#111C18")
-        val textSecondary = if (dark) Color.parseColor("#9AA3AB") else Color.parseColor("#5C666F")
-        val accent = Color.parseColor("#0E6B4E")
-        val dp = resources.displayMetrics.density
+        val bg = SahlUi.color(this, R.color.sahl_surface)
+        val textPrimary = SahlUi.color(this, R.color.sahl_text_primary)
+        val textSecondary = SahlUi.color(this, R.color.sahl_text_secondary)
+        val emerald = SahlUi.color(this, R.color.sahl_emerald)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bg)
-            setOnApplyWindowInsetsListener { v, insets ->
-                val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout())
-                v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-                insets
-            }
-            requestApplyInsets()
         }
 
         // Top bar
+        val headerPadH = SahlUi.dp(this, 12f)
+        val headerPadV = SahlUi.dp(this, 12f)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding((16 * dp).toInt(), (16 * dp).toInt(), (16 * dp).toInt(), (12 * dp).toInt())
+            setPadding(headerPadH, headerPadV, headerPadH, headerPadV)
         }
-        val backBtn = TextView(this).apply {
-            text = "←"
-            textSize = 22f
-            setTextColor(textPrimary)
-            setPadding((8 * dp).toInt(), (4 * dp).toInt(), (16 * dp).toInt(), (4 * dp).toInt())
+        val backBtn = FrameLayout(this).apply {
+            val sz = SahlUi.dp(this@SettingsActivity, 42f)
+            layoutParams = LinearLayout.LayoutParams(sz, sz).apply {
+                marginEnd = SahlUi.dp(this@SettingsActivity, 8f)
+            }
+            background = SahlUi.rippleDrawable(
+                c = this@SettingsActivity,
+                fillColor = Color.TRANSPARENT,
+                radiusDp = 21f,
+                rippleColor = Color.argb(35, Color.red(emerald), Color.green(emerald), Color.blue(emerald))
+            )
+            contentDescription = SahlUi.tr(this@SettingsActivity, "Back", "رجوع")
+            isClickable = true
+            isFocusable = true
+            addView(
+                SahlUi.iconView(
+                    c = this@SettingsActivity,
+                    iconRes = R.drawable.ic_back,
+                    sizeDp = 22f,
+                    tintColor = textPrimary,
+                    contentDesc = null
+                ),
+                FrameLayout.LayoutParams(SahlUi.dp(this@SettingsActivity, 22f), SahlUi.dp(this@SettingsActivity, 22f), Gravity.CENTER)
+            )
             setOnClickListener { finish() }
         }
         val title = TextView(this).apply {
             text = getString(R.string.settings_title)
             textSize = 20f
-            typeface = Typeface.DEFAULT_BOLD
             setTextColor(textPrimary)
+            SahlUi.applyFont(this, bold = true)
         }
         header.addView(backBtn)
         header.addView(title)
         root.addView(header)
 
+        val contentPadH = SahlUi.dp(this, 16f)
+        val contentPadTop = SahlUi.dp(this, 4f)
+        val contentPadBottom = SahlUi.dp(this, 24f)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((16 * dp).toInt(), (4 * dp).toInt(), (16 * dp).toInt(), (24 * dp).toInt())
+            setPadding(contentPadH, contentPadTop, contentPadH, contentPadBottom)
         }
 
-        fun card(): LinearLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(cardBg)
-                cornerRadius = 22 * dp
-            }
-            setPadding((16 * dp).toInt(), (6 * dp).toInt(), (16 * dp).toInt(), (6 * dp).toInt())
-            val lp = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = (14 * dp).toInt() }
-            layoutParams = lp
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val topBars = insets.getInsets(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout())
+            val navBars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            header.setPadding(
+                headerPadH + topBars.left,
+                headerPadV + topBars.top,
+                headerPadH + topBars.right,
+                headerPadV
+            )
+            content.setPadding(
+                contentPadH + maxOf(topBars.left, navBars.left),
+                contentPadTop,
+                contentPadH + maxOf(topBars.right, navBars.right),
+                contentPadBottom + navBars.bottom
+            )
+            insets
         }
 
-        fun divider(): View = View(this).apply {
-            setBackgroundColor(if (dark) Color.parseColor("#2B3035") else Color.parseColor("#EAECEF"))
-            layoutParams = LinearLayout.LayoutParams(-1, (1 * dp).toInt())
-        }
-
-        fun choiceRow(label: String, currentValue: () -> String, onClick: (TextView) -> Unit): LinearLayout {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(0, (14 * dp).toInt(), 0, (14 * dp).toInt())
-            }
-            val tvTitle = TextView(this).apply {
-                text = label
-                textSize = 15.5f
-                setTextColor(textPrimary)
-            }
-            val tvVal = TextView(this).apply {
-                text = currentValue()
-                textSize = 13f
-                setTextColor(accent)
-            }
-            row.addView(tvTitle)
-            row.addView(tvVal)
-            row.setOnClickListener { onClick(tvVal) }
-            return row
-        }
-
-        fun switchRow(label: String, initial: Boolean, onChanged: (Boolean) -> Unit): LinearLayout {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, (10 * dp).toInt(), 0, (10 * dp).toInt())
-            }
-            val tv = TextView(this).apply {
-                text = label
-                textSize = 15.5f
-                setTextColor(textPrimary)
-                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-            }
-            val sw = Switch(this).apply {
-                isChecked = initial
-                setOnCheckedChangeListener { _, checked -> onChanged(checked) }
-            }
-            row.addView(tv)
-            row.addView(sw)
-            return row
-        }
-
-        // Card 1: Capture & Video
-        val cardCapture = card()
-        cardCapture.addView(choiceRow(
-            getString(R.string.setting_capture_mode),
-            {
-                if (prefs.photoMode == PhotoQualityMode.FAST) getString(R.string.setting_capture_fast)
-                else getString(R.string.setting_capture_quality)
-            }
-        ) { tvVal ->
-            val items = arrayOf(getString(R.string.setting_capture_fast), getString(R.string.setting_capture_quality))
-            AlertDialog.Builder(this)
-                .setTitle(R.string.setting_capture_mode)
-                .setItems(items) { _, which ->
+        // Section 1: Capture & Quality
+        content.addView(SahlUi.sectionTitle(this, SahlUi.tr(this, "Capture & Quality", "الالتقاط والجودة")))
+        val cardCapture = SahlUi.card(this)
+        cardCapture.addView(
+            SahlUi.choiceRow(
+                c = this,
+                label = getString(R.string.setting_capture_mode),
+                initialValue = if (prefs.photoMode == PhotoQualityMode.FAST) {
+                    getString(R.string.setting_capture_fast)
+                } else {
+                    getString(R.string.setting_capture_quality)
+                },
+                iconRes = R.drawable.ic_pro
+            ) { tvVal ->
+                val items = listOf(
+                    getString(R.string.setting_capture_fast),
+                    getString(R.string.setting_capture_quality)
+                )
+                val selected = if (prefs.photoMode == PhotoQualityMode.FAST) 0 else 1
+                SahlUi.showBottomSheetPicker(
+                    c = this,
+                    title = getString(R.string.setting_capture_mode),
+                    items = items,
+                    selectedIndex = selected
+                ) { which ->
                     prefs.photoMode = if (which == 0) PhotoQualityMode.FAST else PhotoQualityMode.QUALITY
                     tvVal.text = items[which]
-                }.show()
-        })
-        cardCapture.addView(divider())
-        cardCapture.addView(choiceRow(
-            getString(R.string.setting_video_quality),
-            {
-                when (prefs.videoResolution) {
-                    VideoResolution.HD_720P -> getString(R.string.video_720p)
-                    VideoResolution.FHD_1080P -> getString(R.string.video_1080p)
-                    VideoResolution.UHD_4K -> getString(R.string.video_4k)
                 }
             }
-        ) { tvVal ->
-            val items = arrayOf(getString(R.string.video_720p), getString(R.string.video_1080p), getString(R.string.video_4k))
-            AlertDialog.Builder(this)
-                .setTitle(R.string.setting_video_quality)
-                .setItems(items) { _, which ->
-                    prefs.videoResolution = VideoResolution.fromId(which)
-                    tvVal.text = items[which]
-                }.show()
-        })
-        cardCapture.addView(divider())
-        cardCapture.addView(choiceRow(
-            getString(R.string.setting_grid),
-            {
-                when (prefs.gridMode) {
+        )
+        cardCapture.addView(SahlUi.divider(this))
+        cardCapture.addView(
+            SahlUi.choiceRow(
+                c = this,
+                label = getString(R.string.setting_grid),
+                initialValue = when (prefs.gridMode) {
                     GridMode.OFF -> getString(R.string.grid_off)
                     GridMode.THREE_BY_THREE -> getString(R.string.grid_3x3)
                     GridMode.GOLDEN_RATIO -> getString(R.string.grid_golden)
-                }
-            }
-        ) { tvVal ->
-            val items = arrayOf(getString(R.string.grid_off), getString(R.string.grid_3x3), getString(R.string.grid_golden))
-            AlertDialog.Builder(this)
-                .setTitle(R.string.setting_grid)
-                .setItems(items) { _, which ->
+                },
+                iconRes = R.drawable.ic_grid
+            ) { tvVal ->
+                val items = listOf(
+                    getString(R.string.grid_off),
+                    getString(R.string.grid_3x3),
+                    getString(R.string.grid_golden)
+                )
+                SahlUi.showBottomSheetPicker(
+                    c = this,
+                    title = getString(R.string.setting_grid),
+                    items = items,
+                    selectedIndex = prefs.gridMode.id
+                ) { which ->
                     prefs.gridMode = GridMode.fromId(which)
                     tvVal.text = items[which]
-                }.show()
-        })
-        cardCapture.addView(divider())
-        cardCapture.addView(switchRow(getString(R.string.setting_video_stab), prefs.videoStabilization) {
-            prefs.videoStabilization = it
-        })
-        cardCapture.addView(divider())
-        cardCapture.addView(switchRow(getString(R.string.setting_video_fps60), prefs.videoFps60) {
-            prefs.videoFps60 = it
-        })
+                }
+            }
+        )
+        cardCapture.addView(SahlUi.divider(this))
+        cardCapture.addView(
+            SahlUi.toggleRow(
+                c = this,
+                label = getString(R.string.setting_mirror_front),
+                initial = prefs.mirrorFront,
+                iconRes = R.drawable.ic_flip_camera
+            ) { prefs.mirrorFront = it }
+        )
+        cardCapture.addView(SahlUi.divider(this))
+        cardCapture.addView(
+            SahlUi.toggleRow(
+                c = this,
+                label = getString(R.string.setting_shutter_sound),
+                initial = prefs.shutterSound
+            ) { prefs.shutterSound = it }
+        )
         content.addView(cardCapture)
 
-        // Card 2: Behavior & Privacy
-        val cardBehavior = card()
-        cardBehavior.addView(switchRow(getString(R.string.setting_mirror_front), prefs.mirrorFront) {
-            prefs.mirrorFront = it
-        })
-        cardBehavior.addView(divider())
-        cardBehavior.addView(switchRow(getString(R.string.setting_shutter_sound), prefs.shutterSound) {
-            prefs.shutterSound = it
-        })
-        cardBehavior.addView(divider())
-        cardBehavior.addView(switchRow(getString(R.string.setting_save_location), prefs.saveLocation) { checked ->
-            if (checked && ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 201)
+        // Section 2: Video & Stabilization
+        content.addView(SahlUi.sectionTitle(this, SahlUi.tr(this, "Video & Stabilization", "الفيديو والتثبيت")))
+        val cardVideo = SahlUi.card(this)
+        cardVideo.addView(
+            SahlUi.choiceRow(
+                c = this,
+                label = getString(R.string.setting_video_quality),
+                initialValue = when (prefs.videoResolution) {
+                    VideoResolution.HD_720P -> getString(R.string.video_720p)
+                    VideoResolution.FHD_1080P -> getString(R.string.video_1080p)
+                    VideoResolution.UHD_4K -> getString(R.string.video_4k)
+                },
+                iconRes = R.drawable.ic_aspect
+            ) { tvVal ->
+                val items = listOf(
+                    getString(R.string.video_720p),
+                    getString(R.string.video_1080p),
+                    getString(R.string.video_4k)
+                )
+                SahlUi.showBottomSheetPicker(
+                    c = this,
+                    title = getString(R.string.setting_video_quality),
+                    items = items,
+                    selectedIndex = prefs.videoResolution.id
+                ) { which ->
+                    prefs.videoResolution = VideoResolution.fromId(which)
+                    tvVal.text = items[which]
+                }
             }
-            prefs.saveLocation = checked
-        })
-        cardBehavior.addView(divider())
-        cardBehavior.addView(switchRow(getString(R.string.setting_strip_metadata), prefs.stripMetadata) {
-            prefs.stripMetadata = it
-        })
-        cardBehavior.addView(divider())
-        cardBehavior.addView(choiceRow(
-            getString(R.string.setting_save_folder),
-            {
-                if (prefs.saveFolder == SaveFolder.SAHL_CAMERA) getString(R.string.folder_sahl)
-                else getString(R.string.folder_camera)
+        )
+        cardVideo.addView(SahlUi.divider(this))
+        cardVideo.addView(
+            SahlUi.toggleRow(
+                c = this,
+                label = getString(R.string.setting_video_stab),
+                initial = prefs.videoStabilization
+            ) { prefs.videoStabilization = it }
+        )
+        cardVideo.addView(SahlUi.divider(this))
+        cardVideo.addView(
+            SahlUi.toggleRow(
+                c = this,
+                label = getString(R.string.setting_video_fps60),
+                initial = prefs.videoFps60
+            ) { prefs.videoFps60 = it }
+        )
+        content.addView(cardVideo)
+
+        // Section 3: Privacy & Storage
+        content.addView(SahlUi.sectionTitle(this, SahlUi.tr(this, "Privacy & Storage", "الخصوصية والتخزين")))
+        val cardPrivacy = SahlUi.card(this)
+        cardPrivacy.addView(
+            SahlUi.toggleRow(
+                c = this,
+                label = getString(R.string.setting_strip_metadata),
+                initial = prefs.stripMetadata,
+                iconRes = R.drawable.ic_shield_exif
+            ) { prefs.stripMetadata = it }
+        )
+        cardPrivacy.addView(SahlUi.divider(this))
+        cardPrivacy.addView(
+            SahlUi.toggleRow(
+                c = this,
+                label = getString(R.string.setting_save_location),
+                initial = prefs.saveLocation
+            ) { checked ->
+                if (checked && ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 201)
+                }
+                prefs.saveLocation = checked
             }
-        ) { tvVal ->
-            val items = arrayOf(getString(R.string.folder_sahl), getString(R.string.folder_camera))
-            AlertDialog.Builder(this)
-                .setTitle(R.string.setting_save_folder)
-                .setItems(items) { _, which ->
+        )
+        cardPrivacy.addView(SahlUi.divider(this))
+        cardPrivacy.addView(
+            SahlUi.choiceRow(
+                c = this,
+                label = getString(R.string.setting_save_folder),
+                initialValue = if (prefs.saveFolder == SaveFolder.SAHL_CAMERA) {
+                    getString(R.string.folder_sahl)
+                } else {
+                    getString(R.string.folder_camera)
+                }
+            ) { tvVal ->
+                val items = listOf(
+                    getString(R.string.folder_sahl),
+                    getString(R.string.folder_camera)
+                )
+                SahlUi.showBottomSheetPicker(
+                    c = this,
+                    title = getString(R.string.setting_save_folder),
+                    items = items,
+                    selectedIndex = prefs.saveFolder.id
+                ) { which ->
                     prefs.saveFolder = SaveFolder.fromId(which)
                     tvVal.text = items[which]
-                }.show()
-        })
-        content.addView(cardBehavior)
+                }
+            }
+        )
+        content.addView(cardPrivacy)
 
-        // Card 3: Updates & Version
-        val cardAbout = card()
-        val updateRow = LinearLayout(this).apply {
+        // Section 4: Sahl Suite & Updates
+        content.addView(SahlUi.sectionTitle(this, SahlUi.tr(this, "Sahl Suite & Updates", "تطبيقات سهل والتحديثات")))
+        val cardSuite = SahlUi.card(this)
+
+        val updateHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(SahlUi.dp(this@SettingsActivity, 4f), SahlUi.dp(this@SettingsActivity, 12f), SahlUi.dp(this@SettingsActivity, 4f), SahlUi.dp(this@SettingsActivity, 12f))
+        }
+        val updateInfo = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, (14 * dp).toInt(), 0, (14 * dp).toInt())
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                marginEnd = SahlUi.dp(this@SettingsActivity, 12f)
+            }
         }
         val updateTitle = TextView(this).apply {
-            text = Updater.checkText(this@SettingsActivity)
-            textSize = 15.5f
+            text = getString(R.string.setting_updates)
+            textSize = 15f
             setTextColor(textPrimary)
+            SahlUi.applyFont(this, bold = true)
         }
         val updateSub = TextView(this).apply {
             text = getString(R.string.version_label, BuildConfig.VERSION_NAME)
             textSize = 13f
             setTextColor(textSecondary)
+            SahlUi.applyFont(this)
+            setPadding(0, SahlUi.dp(this@SettingsActivity, 2f), 0, 0)
         }
-        updateRow.addView(updateTitle)
-        updateRow.addView(updateSub)
-        updateRow.setOnClickListener {
+        updateInfo.addView(updateTitle)
+        updateInfo.addView(updateSub)
+
+        val checkBtn = SahlUi.pillButton(
+            c = this,
+            label = Updater.checkText(this),
+            style = SahlUi.PillStyle.TONAL
+        ) {
             updateSub.text = Updater.checkingText(this)
             Thread {
                 val rel = Updater.fetchNewer()
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     if (rel != null) {
                         updateSub.text = Updater.availableText(this, rel)
-                        AlertDialog.Builder(this)
-                            .setTitle(Updater.availableText(this, rel))
-                            .setMessage(rel.notes.ifBlank { Updater.updateNowText(this) })
-                            .setPositiveButton(Updater.updateNowText(this)) { _, _ ->
-                                Updater.downloadAndInstall(this, rel)
-                            }
-                            .setNegativeButton(android.R.string.cancel, null)
-                            .show()
+                        SahlUi.sahlAlertDialog(
+                            c = this,
+                            title = Updater.availableText(this, rel),
+                            message = rel.notes.ifBlank { Updater.updateNowText(this) },
+                            positiveText = Updater.updateNowText(this),
+                            onPositive = { Updater.downloadAndInstall(this, rel) },
+                            negativeText = getString(android.R.string.cancel)
+                        )
                     } else {
                         updateSub.text = Updater.upToDateText(this)
                         Toast.makeText(this, Updater.upToDateText(this), Toast.LENGTH_SHORT).show()
@@ -275,22 +344,18 @@ class SettingsActivity : Activity() {
                 }
             }.start()
         }
-        cardAbout.addView(updateRow)
-        content.addView(cardAbout)
+        updateHeader.addView(updateInfo)
+        updateHeader.addView(checkBtn)
+        cardSuite.addView(updateHeader)
+        cardSuite.addView(SahlUi.divider(this))
+        cardSuite.addView(SahlUnionApps.strip(this, textSecondary))
+        content.addView(cardSuite)
 
-        val goldHdr = if (dark) Color.parseColor("#F5C84C") else Color.parseColor("#B88922")
-        val cardUnion = card()
-        cardUnion.addView(TextView(this).apply {
-            text = if (resources.configuration.locales[0].language == "ar") "اتحاد سهل" else "Sahl Union"
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(goldHdr)
-            setPadding(0, (8 * dp).toInt(), 0, (4 * dp).toInt())
-        })
-        cardUnion.addView(SahlUnionApps.strip(this, textSecondary))
-        content.addView(cardUnion)
-
-        root.addView(ScrollView(this).apply { addView(content) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(content)
+        }, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
+        ViewCompat.requestApplyInsets(root)
     }
 }
