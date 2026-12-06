@@ -32,6 +32,7 @@ import android.view.OrientationEventListener
 import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.View
+import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -145,6 +146,7 @@ class MainActivity : ComponentActivity() {
     private var isVideoMode = false
     private var isRecording = false
     private var isPaused = false
+    private var isActivityResumed = false
     private var lastMediaUri: Uri? = null
     private var lastMediaIsVideo = false
     private val sessionItems = mutableListOf<SessionItem>()
@@ -174,6 +176,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        updateKeepScreenOn(true)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
@@ -298,13 +301,29 @@ class MainActivity : ComponentActivity() {
     private var lastBoundVideoStab: Boolean? = null
     private var lastBoundVideoFps60: Boolean? = null
 
+    private fun isActivelyRecording(): Boolean =
+        isRecording || (::cameraEngine.isInitialized && cameraEngine.isRecording())
+
+    private fun updateKeepScreenOn(keepOn: Boolean) {
+        if (keepOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        if (::previewView.isInitialized) {
+            previewView.keepScreenOn = keepOn
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
+        updateKeepScreenOn(shouldKeepScreenOn(isForeground = true, isRecording = isActivelyRecording()))
         orientationListener.enable()
         overlayView.gridMode = prefs.gridMode
         refreshTopBarLabels()
         if (hasCameraPermission()) {
-            if (::cameraEngine.isInitialized && (
+            if (!isActivelyRecording() && ::cameraEngine.isInitialized && (
                     lastBoundPhotoMode != null && (
                         lastBoundPhotoMode != prefs.photoMode ||
                         lastBoundVideoResolution != prefs.videoResolution ||
@@ -320,13 +339,18 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        isActivityResumed = false
         restoreScreenFlash()
         stopBurstCapture(showReview = false)
         orientationListener.disable()
+        if (!isActivelyRecording()) {
+            updateKeepScreenOn(false)
+        }
         super.onPause()
     }
 
     override fun onDestroy() {
+        isActivityResumed = false
         burstRunnable?.let { mainHandler.removeCallbacks(it) }
         burstRunnable = null
         burstStopRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -337,6 +361,8 @@ class MainActivity : ComponentActivity() {
         countDownTimer?.cancel()
         shutterAudio.release()
         cameraEngine.release()
+        isRecording = false
+        updateKeepScreenOn(false)
         backgroundExecutor.shutdown()
         super.onDestroy()
     }
@@ -515,6 +541,7 @@ class MainActivity : ComponentActivity() {
         previewView = PreviewView(this).apply {
             implementationMode = PreviewView.ImplementationMode.PERFORMANCE
             scaleType = PreviewView.ScaleType.FIT_CENTER
+            keepScreenOn = true
         }
         viewfinderFrame.addView(previewView, FrameLayout.LayoutParams(-1, -1))
 
@@ -1002,12 +1029,18 @@ class MainActivity : ComponentActivity() {
                     requestNeededPermissions()
                 }
                 isVideoMode = video
-                if (isVideoMode && proState.enabled) {
-                    proState = proState.copy(enabled = false)
-                    proPanel.visibility = View.GONE
-                    histogramView.visibility = View.GONE
-                    cameraEngine.setHistogramEnabled(false)
+                if (isVideoMode) {
+                    restoreScreenFlash()
+                    focusRingView.hide()
+                    if (proState.enabled) {
+                        proState = proState.copy(enabled = false)
+                        proPanel.visibility = View.GONE
+                        histogramView.visibility = View.GONE
+                        cameraEngine.setHistogramEnabled(false)
+                        cameraEngine.applyProState(proState)
+                    }
                 }
+                recordBoundSettings()
                 cameraEngine.start(
                     photoMode = prefs.photoMode,
                     videoResolution = prefs.videoResolution,
@@ -1242,11 +1275,6 @@ class MainActivity : ComponentActivity() {
         val flashLabel: String
         val flashActive: Boolean
         when {
-            isVideoMode && prefs.flashMode == 1 -> {
-                flashIconRes = R.drawable.ic_torch
-                flashLabel = getString(R.string.flash_torch)
-                flashActive = true
-            }
             prefs.flashMode == 1 -> {
                 flashIconRes = R.drawable.ic_flash_on
                 flashLabel = getString(R.string.flash_on)
@@ -1263,6 +1291,7 @@ class MainActivity : ComponentActivity() {
                 flashActive = false
             }
         }
+        btnFlash.container.visibility = if (isVideoMode) View.GONE else View.VISIBLE
         btnFlash.icon?.setImageResource(flashIconRes)
         btnFlash.label?.text = flashLabel
         btnFlash.container.contentDescription = flashLabel
@@ -1596,6 +1625,8 @@ class MainActivity : ComponentActivity() {
     private fun updateRecordingUi(durationSec: Long, audioAmplitude: Double = 0.0) {
         val danger = SahlUi.color(this, R.color.sahl_danger)
         if (isRecording) {
+            restoreScreenFlash()
+            updateKeepScreenOn(true)
             recordingBadgeContainer.visibility = View.VISIBLE
             val mins = durationSec / 60
             val secs = durationSec % 60
@@ -1617,6 +1648,7 @@ class MainActivity : ComponentActivity() {
                 setColor(danger)
             }
         } else {
+            updateKeepScreenOn(shouldKeepScreenOn(isForeground = isActivityResumed, isRecording = false))
             recordingBadgeContainer.visibility = View.GONE
             micMeterView.setAmplitude(0.0)
             btnFlip.visibility = View.VISIBLE
@@ -1636,8 +1668,13 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (isVideoMode) {
-            if (!isRecording) shutterAudio.playVideoStart(prefs.shutterSound)
-            else shutterAudio.playVideoStop(prefs.shutterSound)
+            if (!isRecording) {
+                restoreScreenFlash()
+                updateKeepScreenOn(true)
+                shutterAudio.playVideoStart(prefs.shutterSound)
+            } else {
+                shutterAudio.playVideoStop(prefs.shutterSound)
+            }
 
             val videoOutUri = if (isExternalVideoIntent) externalOutputUri else null
             cameraEngine.startOrStopRecording(
@@ -2538,5 +2575,10 @@ class MainActivity : ComponentActivity() {
                 canvas.drawRoundRect(left, top, left + barW, top + barH, barW / 2f, barW / 2f, barPaint)
             }
         }
+    }
+
+    companion object {
+        fun shouldKeepScreenOn(isForeground: Boolean, isRecording: Boolean): Boolean =
+            isForeground || isRecording
     }
 }
