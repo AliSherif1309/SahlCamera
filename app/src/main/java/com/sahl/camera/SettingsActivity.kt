@@ -1,8 +1,10 @@
 package com.sahl.camera
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
 import android.widget.FrameLayout
@@ -13,12 +15,42 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 
 class SettingsActivity : ComponentActivity() {
     private lateinit var prefs: Prefs
+    private var healthSheet: CameraHealthSheet? = null
+    private var healthSummaryView: TextView? = null
+
+    private val exportBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != RESULT_OK) return@registerForActivityResult
+        val uri = result.data?.data ?: return@registerForActivityResult
+        exportSettingsToUri(uri)
+    }
+
+    private val importBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != RESULT_OK) return@registerForActivityResult
+        val uri = result.data?.data ?: return@registerForActivityResult
+        importSettingsFromUri(uri)
+    }
+
+    private val healthPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val denied = results.filterValues { !it }.keys
+        if (denied.isNotEmpty() && denied.none { shouldShowRequestPermissionRationale(it) }) {
+            CameraHealthCheck.openAppDetailsSettings(this)
+        }
+        healthSummaryView?.text = CameraHealthCheck.summaryText(this)
+        healthSheet?.refresh()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -256,6 +288,7 @@ class SettingsActivity : ComponentActivity() {
                     requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 201)
                 }
                 prefs.saveLocation = checked
+                healthSummaryView?.text = CameraHealthCheck.summaryText(this)
             }
         )
         cardPrivacy.addView(SahlUi.divider(this))
@@ -284,11 +317,44 @@ class SettingsActivity : ComponentActivity() {
                 }
             }
         )
+        cardPrivacy.addView(SahlUi.divider(this))
+        cardPrivacy.addView(
+            SahlUi.choiceRow(
+                c = this,
+                label = SahlUi.tr(this, "Export Settings (JSON)", "تصدير الإعدادات (JSON)"),
+                initialValue = CameraBackup.DEFAULT_BACKUP_FILENAME,
+                iconRes = R.drawable.ic_download
+            ) { launchExportDocument() }
+        )
+        cardPrivacy.addView(SahlUi.divider(this))
+        cardPrivacy.addView(
+            SahlUi.choiceRow(
+                c = this,
+                label = SahlUi.tr(this, "Import Settings (JSON)", "استيراد الإعدادات (JSON)"),
+                initialValue = SahlUi.tr(this, "Restore from backup file", "الاستعادة من ملف نسخة احتياطية"),
+                iconRes = R.drawable.ic_history
+            ) { launchImportDocument() }
+        )
         content.addView(cardPrivacy)
 
         // Section 4: Sahl Suite & Updates
         content.addView(SahlUi.sectionTitle(this, SahlUi.tr(this, "Sahl Suite & Updates", "تطبيقات سهل والتحديثات")))
         val cardSuite = SahlUi.card(this)
+
+        val setupRow = SahlUi.choiceRow(
+            c = this,
+            label = SahlUi.tr(this, "Setup & Permissions", "الإعداد والأذونات"),
+            initialValue = CameraHealthCheck.summaryText(this),
+            iconRes = R.drawable.ic_settings
+        ) { tvVal ->
+            healthSummaryView = tvVal
+            openHealthSheet()
+        }
+        // Keep reference to value TextView for onResume refresh
+        val setupTextCol = setupRow.getChildAt(1) as? LinearLayout
+        healthSummaryView = setupTextCol?.getChildAt(1) as? TextView
+        cardSuite.addView(setupRow)
+        cardSuite.addView(SahlUi.divider(this))
 
         val updateHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -357,5 +423,174 @@ class SettingsActivity : ComponentActivity() {
         }, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
         ViewCompat.requestApplyInsets(root)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        healthSummaryView?.text = CameraHealthCheck.summaryText(this)
+        healthSheet?.refresh()
+    }
+
+    override fun onDestroy() {
+        healthSheet?.dismiss()
+        healthSheet = null
+        super.onDestroy()
+    }
+
+    private fun openHealthSheet() {
+        val sheet = healthSheet ?: CameraHealthSheet(
+            activity = this,
+            requestPermissions = { perms -> healthPermissionLauncher.launch(perms) },
+            onDismissed = {
+                healthSheet = null
+                healthSummaryView?.text = CameraHealthCheck.summaryText(this)
+            }
+        ).also { healthSheet = it }
+        sheet.show()
+    }
+
+    private fun launchExportDocument() {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/json"
+            putExtra(Intent.EXTRA_TITLE, CameraBackup.DEFAULT_BACKUP_FILENAME)
+        }
+        try {
+            exportBackupLauncher.launch(intent)
+        } catch (_: Exception) {
+            Toast.makeText(
+                this,
+                SahlUi.tr(this, "No document picker available", "لا يتوفر منتقي ملفات"),
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun launchImportDocument() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain", "*/*"))
+        }
+        try {
+            importBackupLauncher.launch(intent)
+        } catch (_: Exception) {
+            Toast.makeText(
+                this,
+                SahlUi.tr(this, "No document picker available", "لا يتوفر منتقي ملفات"),
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun exportSettingsToUri(uri: Uri) {
+        val appCtx = applicationContext
+        Thread {
+            val ok = try {
+                val payload = CameraBackup.exportToJson(appCtx)
+                val out = try {
+                    appCtx.contentResolver.openOutputStream(uri, "wt")
+                } catch (_: Exception) {
+                    null
+                } ?: appCtx.contentResolver.openOutputStream(uri)
+                if (out != null) {
+                    out.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                    true
+                } else {
+                    false
+                }
+            } catch (_: Exception) {
+                false
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val msg = if (ok) {
+                    SahlUi.tr(this, "Settings exported", "تم تصدير الإعدادات")
+                } else {
+                    SahlUi.tr(this, "Could not export settings", "تعذر تصدير الإعدادات")
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            }
+        }.start()
+    }
+
+    private fun importSettingsFromUri(uri: Uri) {
+        val appCtx = applicationContext
+        Thread {
+            val rawJson = try {
+                appCtx.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            } catch (_: Exception) {
+                null
+            }
+            val parsed = if (rawJson == null) {
+                CameraBackup.ParseResult.Error("Could not read backup file")
+            } else {
+                CameraBackup.parseBackupJson(rawJson)
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                when (parsed) {
+                    is CameraBackup.ParseResult.Error -> {
+                        Toast.makeText(
+                            this,
+                            SahlUi.tr(
+                                this,
+                                "Invalid backup file: ${parsed.reason}",
+                                "ملف النسخة الاحتياطية غير صالح"
+                            ),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    is CameraBackup.ParseResult.Success -> {
+                        val count = parsed.entries.size
+                        SahlUi.sahlAlertDialog(
+                            c = this,
+                            title = SahlUi.tr(this, "Import Settings", "استيراد الإعدادات"),
+                            message = SahlUi.tr(
+                                this,
+                                "Restore $count camera settings from this backup? Existing settings will be replaced.",
+                                "استعادة $count من إعدادات الكاميرا من هذه النسخة الاحتياطية؟ سيتم استبدال الإعدادات الحالية."
+                            ),
+                            positiveText = SahlUi.tr(this, "Import", "استيراد"),
+                            onPositive = { applyImportedEntries(parsed.entries) },
+                            negativeText = getString(android.R.string.cancel)
+                        )
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun applyImportedEntries(entries: Map<String, Any>) {
+        val appCtx = applicationContext
+        Thread {
+            val restoredCount = try {
+                val sp = appCtx.getSharedPreferences(CameraBackup.PREFS_NAME, MODE_PRIVATE)
+                CameraBackup.applyParsedToPrefs(sp, entries)
+            } catch (_: Exception) {
+                -1
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (restoredCount > 0) {
+                    Toast.makeText(
+                        this,
+                        SahlUi.tr(
+                            this,
+                            "Restored $restoredCount settings",
+                            "تمت استعادة $restoredCount من الإعدادات"
+                        ),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    recreate()
+                } else {
+                    Toast.makeText(
+                        this,
+                        SahlUi.tr(this, "Could not restore settings", "تعذر استعادة الإعدادات"),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }.start()
     }
 }
