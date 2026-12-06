@@ -426,7 +426,7 @@ class MainActivity : ComponentActivity() {
             val hPad = SahlUi.dp(this@MainActivity, if (initialText != null) 10f else 9f)
             val vPad = SahlUi.dp(this@MainActivity, 6f)
             setPadding(hPad, vPad, hPad, vPad)
-            minHeight = SahlUi.dp(this@MainActivity, 34f)
+            minimumHeight = SahlUi.dp(this@MainActivity, 34f)
             layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
                 marginEnd = SahlUi.dp(this@MainActivity, marginEndDp)
             }
