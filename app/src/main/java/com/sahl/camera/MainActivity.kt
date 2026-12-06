@@ -77,11 +77,15 @@ class MainActivity : ComponentActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val backgroundExecutor: ExecutorService = Executors.newFixedThreadPool(2)
 
+    private lateinit var rootLayout: FrameLayout
     private lateinit var permissionOverlay: LinearLayout
     private lateinit var viewfinderFrame: FrameLayout
+    private lateinit var bottomOverlayContainer: LinearLayout
+    private lateinit var viewfinderControls: LinearLayout
     private lateinit var bottomContainer: LinearLayout
     private lateinit var topScroll: HorizontalScrollView
     private lateinit var topBar: LinearLayout
+    private var lastTopSafeInset = 0
     private lateinit var btnFlash: HudPill
     private lateinit var btnTorch: HudPill
     private lateinit var btnAspect: HudPill
@@ -518,12 +522,7 @@ class MainActivity : ComponentActivity() {
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
         }
-
-        val mainColumn = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
-        }
-        root.addView(mainColumn, FrameLayout.LayoutParams(-1, -1))
+        rootLayout = root
 
         screenFlashOverlay = View(this).apply {
             visibility = View.GONE
@@ -533,9 +532,15 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        val initialScreenW = resources.displayMetrics.widthPixels
+        val initialFourByThreeH = (initialScreenW * 4f / 3f).toInt()
         viewfinderFrame = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
         }
+        root.addView(
+            viewfinderFrame,
+            FrameLayout.LayoutParams(-1, initialFourByThreeH, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+        )
 
         // Viewfinder using SurfaceView (PERFORMANCE) + FIT_CENTER so preview matches saved photo 1:1
         previewView = PreviewView(this).apply {
@@ -617,7 +622,8 @@ class MainActivity : ComponentActivity() {
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(Color.TRANSPARENT)
+            isClickable = true
             setPadding((10 * dp).toInt(), (8 * dp).toInt(), (10 * dp).toInt(), (8 * dp).toInt())
         }
 
@@ -745,16 +751,13 @@ class MainActivity : ComponentActivity() {
         topBar.addView(spacer)
         topBar.addView(btnSettings.container)
 
-        val screenW = resources.displayMetrics.widthPixels
-        val fourByThreeH = (screenW * 4f / 3f).toInt()
         topScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             isFillViewport = true
-            setBackgroundColor(Color.BLACK)
+            isClickable = true
+            setBackgroundColor(SOLID_BAR_COLOR)
             addView(topBar, FrameLayout.LayoutParams(-2, -2))
         }
-        mainColumn.addView(topScroll, LinearLayout.LayoutParams(-1, -2))
-        mainColumn.addView(viewfinderFrame, LinearLayout.LayoutParams(-1, fourByThreeH))
 
         qrBannerText = TextView(this).apply {
             setTextColor(Color.WHITE)
@@ -790,7 +793,7 @@ class MainActivity : ComponentActivity() {
                 lastQrText?.let { showQrDialog(it) }
             }
         }
-        viewfinderFrame.addView(
+        root.addView(
             qrBanner,
             FrameLayout.LayoutParams(-2, -2).apply {
                 gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -834,7 +837,7 @@ class MainActivity : ComponentActivity() {
                 focusRingView.hide()
             }
         }
-        viewfinderFrame.addView(
+        root.addView(
             aeAfLockPill,
             FrameLayout.LayoutParams(-2, -2).apply {
                 gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -851,7 +854,7 @@ class MainActivity : ComponentActivity() {
             background = SahlUi.roundedDrawable(hudPanel, 14 * dp, hudBorder, (1 * dp).toInt().coerceAtLeast(1))
             visibility = View.GONE
         }
-        viewfinderFrame.addView(
+        root.addView(
             focusHintPill,
             FrameLayout.LayoutParams(-2, -2).apply {
                 gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -861,7 +864,7 @@ class MainActivity : ComponentActivity() {
 
         // Histogram overlay (top-end of viewfinder)
         histogramView = HistogramView(this).apply { visibility = View.GONE }
-        viewfinderFrame.addView(
+        root.addView(
             histogramView,
             FrameLayout.LayoutParams((128 * dp).toInt(), (56 * dp).toInt()).apply {
                 gravity = Gravity.TOP or Gravity.END
@@ -869,6 +872,9 @@ class MainActivity : ComponentActivity() {
                 marginEnd = (12 * dp).toInt()
             }
         )
+
+        // Permanent top bar overlay pinned to Gravity.TOP
+        root.addView(topScroll, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
         // Recording Timer Badge + Live Mic Level Meter (topMargin set dynamically via WindowInsets)
         recordingBadgeContainer = LinearLayout(this).apply {
@@ -915,6 +921,7 @@ class MainActivity : ComponentActivity() {
         exposureContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
             background = SahlUi.roundedDrawable(hudPanel, 18 * dp, hudBorder, (1 * dp).toInt().coerceAtLeast(1))
             setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
         }
@@ -944,14 +951,16 @@ class MainActivity : ComponentActivity() {
         exposureContainer.addView(sunIcon)
         exposureContainer.addView(exposureSeek)
 
-        // Bottom Controls Container (bottom nav bar inset applied dynamically)
+        // Bottom Controls Container / Dock (always pinned at bottom; nav bar inset applied dynamically)
         val bottomBasePadH = (16 * dp).toInt()
         val bottomBasePadTop = (8 * dp).toInt()
         val bottomBasePadBot = (20 * dp).toInt()
         bottomContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.BLACK)
+            isClickable = true
+            isFocusable = true
+            setBackgroundColor(SOLID_BAR_COLOR)
             setPadding(bottomBasePadH, bottomBasePadTop, bottomBasePadH, bottomBasePadBot)
         }
 
@@ -959,6 +968,7 @@ class MainActivity : ComponentActivity() {
         zoomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
+            isClickable = true
         }
         rebuildZoomPills(minZoom, maxZoom, 1f)
 
@@ -966,6 +976,7 @@ class MainActivity : ComponentActivity() {
         proPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
+            isClickable = true
             background = SahlUi.roundedDrawable(hudPanel, 18 * dp, hudBorder, (1 * dp).toInt().coerceAtLeast(1))
             setPadding((10 * dp).toInt(), (7 * dp).toInt(), (10 * dp).toInt(), (7 * dp).toInt())
         }
@@ -994,19 +1005,13 @@ class MainActivity : ComponentActivity() {
         proPanel.addView(proControlRow)
         proPanel.addView(proSliderRow)
 
-        val viewfinderControls = LinearLayout(this).apply {
+        viewfinderControls = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
         }
         viewfinderControls.addView(proPanel, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = (6 * dp).toInt() })
         viewfinderControls.addView(exposureContainer, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = (6 * dp).toInt() })
         viewfinderControls.addView(zoomBar)
-        viewfinderFrame.addView(
-            viewfinderControls,
-            FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-                bottomMargin = (10 * dp).toInt()
-            }
-        )
 
         // Photo / Video Mode Tabs
         val modeTabs = LinearLayout(this).apply {
@@ -1188,13 +1193,29 @@ class MainActivity : ComponentActivity() {
         shutterRow.addView(rightSlot)
         bottomContainer.addView(shutterRow, LinearLayout.LayoutParams(-1, -2))
 
-        mainColumn.addView(bottomContainer, LinearLayout.LayoutParams(-1, 0, 1f))
+        // Permanent bottom overlay: zoom/EV/Pro controls anchored directly above pinned bottomDock
+        bottomOverlayContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(Color.TRANSPARENT)
+            isClickable = false
+        }
+        bottomOverlayContainer.addView(
+            viewfinderControls,
+            LinearLayout.LayoutParams(-2, -2).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = (10 * dp).toInt()
+            }
+        )
+        bottomOverlayContainer.addView(bottomContainer, LinearLayout.LayoutParams(-1, -2))
+        root.addView(bottomOverlayContainer, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
 
         // Permission Overlay
         val permPad = (32 * dp).toInt()
         permissionOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
+            isClickable = true
             setBackgroundColor(SahlUi.color(this@MainActivity, R.color.sahl_surface))
             setPadding(permPad, permPad, permPad, permPad)
             visibility = View.GONE
@@ -1215,14 +1236,25 @@ class MainActivity : ComponentActivity() {
         root.addView(permissionOverlay, FrameLayout.LayoutParams(-1, -1))
         root.addView(screenFlashOverlay, FrameLayout.LayoutParams(-1, -1))
 
+        val relayoutListener = View.OnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+            if ((r - l) != (oldR - oldL) || (b - t) != (oldB - oldT)) {
+                updateViewfinderLayout()
+            }
+        }
+        root.addOnLayoutChangeListener(relayoutListener)
+        topScroll.addOnLayoutChangeListener(relayoutListener)
+        bottomContainer.addOnLayoutChangeListener(relayoutListener)
+
         // Cutout-safe top insets + navigation bar bottom insets
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val topSafe = insets.getInsets(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout())
             val navSafe = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            lastTopSafeInset = topSafe.top
             val sideLeft = maxOf(topSafe.left, navSafe.left)
             val sideRight = maxOf(topSafe.right, navSafe.right)
 
             topScroll.setPadding(sideLeft, topSafe.top, sideRight, 0)
+            viewfinderControls.setPadding(sideLeft, 0, sideRight, 0)
             bottomContainer.setPadding(
                 bottomBasePadH + sideLeft,
                 bottomBasePadTop,
@@ -1236,19 +1268,7 @@ class MainActivity : ComponentActivity() {
                 permPad + navSafe.bottom
             )
 
-            val badgeTop = topSafe.top + SahlUi.dp(this@MainActivity, 56f)
-            (recordingBadgeContainer.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-                if (lp.topMargin != badgeTop) {
-                    lp.topMargin = badgeTop
-                    recordingBadgeContainer.layoutParams = lp
-                }
-            }
-            (burstBadge.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-                if (lp.topMargin != badgeTop) {
-                    lp.topMargin = badgeTop
-                    burstBadge.layoutParams = lp
-                }
-            }
+            updateViewfinderLayout()
             insets
         }
 
@@ -1522,35 +1542,74 @@ class MainActivity : ComponentActivity() {
         val danger = SahlUi.color(this, R.color.sahl_danger)
         (shutterInner.background as? GradientDrawable)?.setColor(if (isVideoMode) danger else Color.WHITE)
 
-        val screenW = resources.displayMetrics.widthPixels
-        if (isVideoMode) {
-            previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
-            viewfinderFrame.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-            bottomContainer.layoutParams = LinearLayout.LayoutParams(-1, -2)
+        previewView.scaleType = if (isVideoMode || prefs.aspectRatio != PhotoAspectRatio.RATIO_4_3) {
+            PreviewView.ScaleType.FILL_CENTER
         } else {
-            when (prefs.aspectRatio) {
-                PhotoAspectRatio.RATIO_4_3 -> {
-                    previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
-                    viewfinderFrame.layoutParams = LinearLayout.LayoutParams(-1, (screenW * 4f / 3f).toInt())
-                    bottomContainer.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-                }
-                PhotoAspectRatio.RATIO_16_9 -> {
-                    previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
-                    viewfinderFrame.layoutParams = LinearLayout.LayoutParams(-1, (screenW * 16f / 9f).toInt())
-                    bottomContainer.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-                }
-                PhotoAspectRatio.RATIO_1_1 -> {
-                    previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
-                    viewfinderFrame.layoutParams = LinearLayout.LayoutParams(-1, screenW)
-                    bottomContainer.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-                }
-                PhotoAspectRatio.FULL -> {
-                    previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
-                    viewfinderFrame.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-                    bottomContainer.layoutParams = LinearLayout.LayoutParams(-1, -2)
-                }
+            PreviewView.ScaleType.FIT_CENTER
+        }
+        updateViewfinderLayout()
+    }
+
+    private fun updateViewfinderLayout() {
+        if (!::rootLayout.isInitialized || !::viewfinderFrame.isInitialized) return
+        val rootW = rootLayout.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val rootH = rootLayout.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val topH = if (::topScroll.isInitialized) topScroll.height else 0
+        val bottomH = if (::bottomContainer.isInitialized) bottomContainer.height else 0
+
+        val spec = computePreviewLayout(
+            rootWidth = rootW,
+            rootHeight = rootH,
+            topBarHeight = topH,
+            bottomDockHeight = bottomH,
+            isVideoMode = isVideoMode,
+            aspectRatio = prefs.aspectRatio
+        )
+
+        val desiredHeight = if (isVideoMode || prefs.aspectRatio == PhotoAspectRatio.FULL) {
+            FrameLayout.LayoutParams.MATCH_PARENT
+        } else {
+            spec.heightPx
+        }
+        val vfLp = (viewfinderFrame.layoutParams as? FrameLayout.LayoutParams)
+            ?: FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, desiredHeight)
+        val desiredGravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        if (
+            vfLp.width != FrameLayout.LayoutParams.MATCH_PARENT ||
+            vfLp.height != desiredHeight ||
+            vfLp.topMargin != spec.topMarginPx ||
+            vfLp.gravity != desiredGravity
+        ) {
+            vfLp.width = FrameLayout.LayoutParams.MATCH_PARENT
+            vfLp.height = desiredHeight
+            vfLp.topMargin = spec.topMarginPx
+            vfLp.gravity = desiredGravity
+            viewfinderFrame.layoutParams = vfLp
+        }
+
+        if (::topScroll.isInitialized) {
+            topScroll.setBackgroundColor(barBackgroundColor(spec.overlapsTopBar))
+        }
+        if (::bottomContainer.isInitialized) {
+            bottomContainer.setBackgroundColor(barBackgroundColor(spec.overlapsBottomDock))
+        }
+
+        val topOverlayMargin = maxOf(topH, spec.topMarginPx) + SahlUi.dp(this, 12f)
+        fun updateTopMargin(view: View, margin: Int) {
+            val lp = view.layoutParams as? FrameLayout.LayoutParams ?: return
+            if (lp.topMargin != margin) {
+                lp.topMargin = margin
+                view.layoutParams = lp
             }
         }
+        if (::qrBanner.isInitialized) updateTopMargin(qrBanner, topOverlayMargin)
+        if (::aeAfLockPill.isInitialized) updateTopMargin(aeAfLockPill, topOverlayMargin)
+        if (::focusHintPill.isInitialized) updateTopMargin(focusHintPill, topOverlayMargin)
+        if (::histogramView.isInitialized) updateTopMargin(histogramView, topOverlayMargin)
+
+        val badgeTop = maxOf(lastTopSafeInset + SahlUi.dp(this, 56f), topH + SahlUi.dp(this, 8f))
+        if (::recordingBadgeContainer.isInitialized) updateTopMargin(recordingBadgeContainer, badgeTop)
+        if (::burstBadge.isInitialized) updateTopMargin(burstBadge, badgeTop)
     }
 
     private fun buildZoomPresets(minZ: Float, maxZ: Float): List<ZoomPreset> {
@@ -1641,6 +1700,7 @@ class MainActivity : ComponentActivity() {
                 SahlUi.tr(this, "Pause recording", "إيقاف التسجيل مؤقتًا")
             }
             btnVideoSnapshot.visibility = if (::cameraEngine.isInitialized && cameraEngine.canTakeVideoSnapshot) View.VISIBLE else View.GONE
+            topScroll.visibility = View.INVISIBLE
             topBar.visibility = View.INVISIBLE
             (shutterInner.background as? GradientDrawable)?.apply {
                 shape = GradientDrawable.RECTANGLE
@@ -1654,6 +1714,7 @@ class MainActivity : ComponentActivity() {
             btnFlip.visibility = View.VISIBLE
             btnPauseResume.visibility = View.GONE
             btnVideoSnapshot.visibility = View.GONE
+            topScroll.visibility = View.VISIBLE
             topBar.visibility = View.VISIBLE
             (shutterInner.background as? GradientDrawable)?.apply {
                 shape = GradientDrawable.OVAL
@@ -2578,6 +2639,71 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        val SOLID_BAR_COLOR: Int = 0xFF000000.toInt()
+        val OVERLAY_BAR_SCRIM_COLOR: Int = 0x88000000.toInt()
+
+        data class PreviewLayoutSpec(
+            val widthPx: Int,
+            val heightPx: Int,
+            val topMarginPx: Int,
+            val overlapsTopBar: Boolean,
+            val overlapsBottomDock: Boolean
+        )
+
+        fun barBackgroundColor(overlapsPreview: Boolean): Int =
+            if (overlapsPreview) OVERLAY_BAR_SCRIM_COLOR else SOLID_BAR_COLOR
+
+        fun computePreviewLayout(
+            rootWidth: Int,
+            rootHeight: Int,
+            topBarHeight: Int,
+            bottomDockHeight: Int,
+            isVideoMode: Boolean,
+            aspectRatio: PhotoAspectRatio
+        ): PreviewLayoutSpec {
+            if (rootWidth <= 0 || rootHeight <= 0) {
+                return PreviewLayoutSpec(
+                    widthPx = rootWidth.coerceAtLeast(0),
+                    heightPx = rootHeight.coerceAtLeast(0),
+                    topMarginPx = 0,
+                    overlapsTopBar = true,
+                    overlapsBottomDock = true
+                )
+            }
+            if (isVideoMode || aspectRatio == PhotoAspectRatio.FULL) {
+                return PreviewLayoutSpec(
+                    widthPx = rootWidth,
+                    heightPx = rootHeight,
+                    topMarginPx = 0,
+                    overlapsTopBar = true,
+                    overlapsBottomDock = true
+                )
+            }
+            val rawTargetH = when (aspectRatio) {
+                PhotoAspectRatio.RATIO_4_3 -> (rootWidth * 4f / 3f).toInt()
+                PhotoAspectRatio.RATIO_16_9 -> (rootWidth * 16f / 9f).toInt()
+                PhotoAspectRatio.RATIO_1_1 -> rootWidth
+                PhotoAspectRatio.FULL -> rootHeight
+            }
+            val heightPx = rawTargetH.coerceIn(1, rootHeight)
+            val availTop = topBarHeight.coerceIn(0, rootHeight)
+            val availBottom = (rootHeight - bottomDockHeight).coerceIn(availTop, rootHeight)
+            val availH = (availBottom - availTop).coerceAtLeast(0)
+            val topMarginPx = if (heightPx <= availH) {
+                availTop + (availH - heightPx) / 2
+            } else {
+                minOf(availTop, rootHeight - heightPx).coerceAtLeast(0)
+            }
+            val previewBottom = topMarginPx + heightPx
+            return PreviewLayoutSpec(
+                widthPx = rootWidth,
+                heightPx = heightPx,
+                topMarginPx = topMarginPx,
+                overlapsTopBar = topMarginPx < availTop,
+                overlapsBottomDock = previewBottom > availBottom
+            )
+        }
+
         fun shouldKeepScreenOn(isForeground: Boolean, isRecording: Boolean): Boolean =
             isForeground || isRecording
     }

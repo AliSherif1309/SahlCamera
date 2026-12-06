@@ -336,4 +336,77 @@ class CameraLogicTest {
         )
         assertEquals(null, CameraEngine.resolveVideo60FpsRange(emptyList()))
     }
+
+    @Test
+    fun previewLayoutKeepsOverlayBarsScrimmedAndNeverOverflows() {
+        // 20:9 phone (1080x2400), topBar=160, bottomDock=360 -> safe middle height=1880
+        val fourThree = MainActivity.computePreviewLayout(
+            rootWidth = 1080,
+            rootHeight = 2400,
+            topBarHeight = 160,
+            bottomDockHeight = 360,
+            isVideoMode = false,
+            aspectRatio = PhotoAspectRatio.RATIO_4_3
+        )
+        assertEquals(1440, fourThree.heightPx)
+        assertEquals(380, fourThree.topMarginPx)
+        assertTrue(!fourThree.overlapsTopBar)
+        assertTrue(!fourThree.overlapsBottomDock)
+        assertEquals(MainActivity.SOLID_BAR_COLOR, MainActivity.barBackgroundColor(fourThree.overlapsTopBar))
+        assertEquals(MainActivity.SOLID_BAR_COLOR, MainActivity.barBackgroundColor(fourThree.overlapsBottomDock))
+
+        val square = MainActivity.computePreviewLayout(
+            rootWidth = 1080,
+            rootHeight = 2400,
+            topBarHeight = 160,
+            bottomDockHeight = 360,
+            isVideoMode = false,
+            aspectRatio = PhotoAspectRatio.RATIO_1_1
+        )
+        assertEquals(1080, square.heightPx)
+        assertEquals(560, square.topMarginPx)
+        assertTrue(!square.overlapsTopBar)
+        assertTrue(!square.overlapsBottomDock)
+
+        // 16:9 on 20:9 phone: height 1920 > 1880 -> starts at topBar (160), extends behind bottomDock
+        val sixteenNineTall = MainActivity.computePreviewLayout(
+            rootWidth = 1080,
+            rootHeight = 2400,
+            topBarHeight = 160,
+            bottomDockHeight = 360,
+            isVideoMode = false,
+            aspectRatio = PhotoAspectRatio.RATIO_16_9
+        )
+        assertEquals(1920, sixteenNineTall.heightPx)
+        assertEquals(160, sixteenNineTall.topMarginPx)
+        assertTrue(!sixteenNineTall.overlapsTopBar)
+        assertTrue(sixteenNineTall.overlapsBottomDock)
+        assertEquals(MainActivity.SOLID_BAR_COLOR, MainActivity.barBackgroundColor(sixteenNineTall.overlapsTopBar))
+        assertEquals(MainActivity.OVERLAY_BAR_SCRIM_COLOR, MainActivity.barBackgroundColor(sixteenNineTall.overlapsBottomDock))
+
+        // 16:9 on 16:9 phone (1080x1920): fills full height, overlaps both topBar and bottomDock
+        val sixteenNineCompact = MainActivity.computePreviewLayout(
+            rootWidth = 1080,
+            rootHeight = 1920,
+            topBarHeight = 140,
+            bottomDockHeight = 340,
+            isVideoMode = false,
+            aspectRatio = PhotoAspectRatio.RATIO_16_9
+        )
+        assertEquals(1920, sixteenNineCompact.heightPx)
+        assertEquals(0, sixteenNineCompact.topMarginPx)
+        assertTrue(sixteenNineCompact.overlapsTopBar)
+        assertTrue(sixteenNineCompact.overlapsBottomDock)
+
+        // Full photo and Video modes fill the entire root behind both bars
+        val fullPhoto = MainActivity.computePreviewLayout(1080, 2400, 160, 360, false, PhotoAspectRatio.FULL)
+        assertEquals(2400, fullPhoto.heightPx)
+        assertEquals(0, fullPhoto.topMarginPx)
+        assertTrue(fullPhoto.overlapsTopBar && fullPhoto.overlapsBottomDock)
+
+        val videoMode = MainActivity.computePreviewLayout(1080, 2400, 160, 360, true, PhotoAspectRatio.RATIO_4_3)
+        assertEquals(2400, videoMode.heightPx)
+        assertEquals(0, videoMode.topMarginPx)
+        assertTrue(videoMode.overlapsTopBar && videoMode.overlapsBottomDock)
+    }
 }
