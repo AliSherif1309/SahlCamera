@@ -147,6 +147,7 @@ class MainActivity : ComponentActivity() {
     private var isPaused = false
     private var lastMediaUri: Uri? = null
     private var lastMediaIsVideo = false
+    private val sessionItems = mutableListOf<SessionItem>()
     private var pendingPhotoSaves = 0
     private var openGalleryWhenSaved = false
     private var countDownTimer: CountDownTimer? = null
@@ -1747,6 +1748,7 @@ class MainActivity : ComponentActivity() {
                 finish()
             } else {
                 pendingPhotoSaves = (pendingPhotoSaves - 1).coerceAtLeast(0)
+                recordSessionItem(uri, isVideo = false)
                 lastMediaUri = uri
                 lastMediaIsVideo = false
                 if (!shouldEnhanceHd && prefs.aspectRatio != PhotoAspectRatio.RATIO_1_1) {
@@ -1810,7 +1812,16 @@ class MainActivity : ComponentActivity() {
             ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
     }
 
+    private fun recordSessionItem(uri: Uri, isVideo: Boolean) {
+        sessionItems.removeAll { it.uri == uri }
+        sessionItems.add(0, SessionItem(uri, isVideo))
+        while (sessionItems.size > 50) {
+            sessionItems.removeAt(sessionItems.lastIndex)
+        }
+    }
+
     private fun updateThumbnailFromUri(uri: Uri, isVideo: Boolean) {
+        recordSessionItem(uri, isVideo)
         lastMediaUri = uri
         lastMediaIsVideo = isVideo
         submitBackground {
@@ -1842,17 +1853,60 @@ class MainActivity : ComponentActivity() {
             openGalleryWhenSaved = true
             return
         }
-        val uri = lastMediaUri ?: return
-        val mime = if (lastMediaIsVideo) "video/*" else "image/*"
-        val sahlIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, mime)
-            setPackage("com.sahl.gallery")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val latestSession = sessionItems.firstOrNull()
+        val uri = latestSession?.uri ?: lastMediaUri ?: return
+        val isVideo = latestSession?.isVideo ?: lastMediaIsVideo
+        val mime = if (isVideo) "video/*" else "image/*"
+
+        if (CameraHealthCheck.isGalleryInstalled(this)) {
+            val sessionUris = if (sessionItems.isNotEmpty()) {
+                sessionItems.map { it.uri }
+            } else {
+                listOf(uri)
+            }
+            val sahlIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                setPackage(CameraHealthCheck.SAHL_GALLERY_PACKAGE)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                putParcelableArrayListExtra("com.sahl.extra.SESSION_URIS", ArrayList(sessionUris))
+                putExtra("com.sahl.extra.CAMERA_ROLL", true)
+                if (sessionUris.isNotEmpty()) {
+                    val clip = ClipData.newUri(contentResolver, "session_media", sessionUris[0])
+                    for (i in 1 until sessionUris.size) {
+                        clip.addItem(ClipData.Item(sessionUris[i]))
+                    }
+                    clipData = clip
+                }
+            }
+            try {
+                startActivity(sahlIntent)
+                return
+            } catch (_: Exception) { }
         }
-        try {
-            startActivity(sahlIntent)
+
+        if (sessionItems.isNotEmpty()) {
+            SessionPreview.show(this, sessionItems, backgroundExecutor) {
+                val head = sessionItems.firstOrNull()
+                if (head != null) {
+                    lastMediaUri = head.uri
+                    lastMediaIsVideo = head.isVideo
+                    submitBackground {
+                        val bmp = MediaSaver.loadThumbnailForUri(this, head.uri)
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            if (bmp != null) btnThumbnail.setImageBitmap(bmp)
+                            else refreshThumbnail()
+                        }
+                    }
+                } else {
+                    lastMediaUri = null
+                    lastMediaIsVideo = false
+                    btnThumbnail.setImageDrawable(null)
+                    refreshThumbnail()
+                }
+            }
             return
-        } catch (_: Exception) { }
+        }
 
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mime)
@@ -2299,6 +2353,7 @@ class MainActivity : ComponentActivity() {
 
         fun saveFrames(toSave: List<BurstFrame>) {
             submitBackground {
+                val savedUris = mutableListOf<Uri>()
                 var lastUri: Uri? = null
                 try {
                     for (f in toSave) {
@@ -2314,7 +2369,10 @@ class MainActivity : ComponentActivity() {
                             cropToSquare = prefs.aspectRatio == PhotoAspectRatio.RATIO_1_1,
                             applyEnhancement = prefs.photoMode == PhotoQualityMode.QUALITY
                         )
-                        if (u != null) lastUri = u
+                        if (u != null) {
+                            savedUris.add(u)
+                            lastUri = u
+                        }
                     }
                 } finally {
                     session.requestCleanup()
@@ -2322,6 +2380,9 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     if (currentBurstSession === session) currentBurstSession = null
+                    for (u in savedUris) {
+                        recordSessionItem(u, isVideo = false)
+                    }
                     if (lastUri != null) {
                         updateThumbnailFromUri(lastUri, false)
                         Toast.makeText(this, getString(R.string.saved_photo), Toast.LENGTH_SHORT).show()

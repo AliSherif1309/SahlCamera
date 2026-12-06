@@ -430,12 +430,28 @@ object CameraHealthCheck {
     }
 
     fun openBatteryOptimizationSettings(context: Context) {
-        val intents = listOf(
-            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                data = Uri.fromParts("package", context.packageName, null)
+        val intents = mutableListOf<Intent>()
+        if (isPermissionDeclared(context, Manifest.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)) {
+            intents += Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:${context.packageName}")
             }
-        )
+        }
+        intents += Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+        intents += Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", context.packageName, null)
+        }
+        val pm = context.packageManager
+        for (intent in intents) {
+            if (context !is android.app.Activity) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                if (intent.resolveActivity(pm) != null) {
+                    context.startActivity(intent)
+                    return
+                }
+            } catch (_: Exception) { }
+        }
         for (intent in intents) {
             try {
                 context.startActivity(intent)
@@ -449,7 +465,6 @@ object CameraHealthCheck {
         var count = 0
         if (!hasPermission(context, Manifest.permission.CAMERA)) count++
         if (!hasPermission(context, Manifest.permission.RECORD_AUDIO)) count++
-        if (!hasMediaReadAccess(context)) count++
         if (prefs.saveLocation && !hasLocationAccess(context)) count++
         if (!isBatteryOptimizationIgnored(context)) count++
         return count
@@ -541,18 +556,7 @@ class CameraHealthSheet(
                 cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
                 setStroke(SahlUi.dp(c, 1f).coerceAtLeast(1), outline)
             }
-            setPadding(SahlUi.dp(c, 20f), SahlUi.dp(c, 12f), SahlUi.dp(c, 20f), baseBottomPad)
-        }
-
-        ViewCompat.setOnApplyWindowInsetsListener(sheet) { v, insets ->
-            val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
-            v.setPadding(
-                SahlUi.dp(c, 20f) + nav.left,
-                SahlUi.dp(c, 12f),
-                SahlUi.dp(c, 20f) + nav.right,
-                baseBottomPad + nav.bottom
-            )
-            insets
+            setPadding(0, SahlUi.dp(c, 12f), 0, 0)
         }
 
         // Drag handle
@@ -562,18 +566,23 @@ class CameraHealthSheet(
             },
             LinearLayout.LayoutParams(SahlUi.dp(c, 38f), SahlUi.dp(c, 4f)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-                bottomMargin = SahlUi.dp(c, 14f)
+                bottomMargin = SahlUi.dp(c, 10f)
             }
         )
 
+        val contentBox = LinearLayout(c).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(SahlUi.dp(c, 20f), SahlUi.dp(c, 4f), SahlUi.dp(c, 20f), baseBottomPad)
+        }
+
         // Header
-        sheet.addView(TextView(c).apply {
+        contentBox.addView(TextView(c).apply {
             text = SahlUi.tr(c, "Setup & Permissions", "الإعداد والأذونات")
             textSize = 18.5f
             setTextColor(textPrimary)
             SahlUi.applyFont(this, bold = true)
         })
-        sheet.addView(TextView(c).apply {
+        contentBox.addView(TextView(c).apply {
             text = SahlUi.tr(
                 c,
                 "Check camera permissions, battery rules, and hardware extensions.",
@@ -589,27 +598,60 @@ class CameraHealthSheet(
             orientation = LinearLayout.VERTICAL
         }
         itemsContainer = listBox
-
-        val maxListHeight = (c.resources.displayMetrics.heightPixels * 0.58f).toInt()
-        val scroll = object : ScrollView(c) {
-            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val capped = MeasureSpec.makeMeasureSpec(maxListHeight, MeasureSpec.AT_MOST)
-                super.onMeasure(widthMeasureSpec, capped)
+        contentBox.addView(
+            listBox,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = SahlUi.dp(c, 14f)
             }
-        }.apply {
-            isVerticalScrollBarEnabled = true
-            addView(listBox)
-        }
-        sheet.addView(scroll, LinearLayout.LayoutParams(-1, -2).apply {
-            bottomMargin = SahlUi.dp(c, 14f)
-        })
+        )
 
         val doneBtn = SahlUi.pillButton(
             c = c,
             label = SahlUi.tr(c, "Done", "تم"),
             style = SahlUi.PillStyle.PRIMARY
         ) { d.dismiss() }
-        sheet.addView(doneBtn, LinearLayout.LayoutParams(-1, -2))
+        contentBox.addView(
+            doneBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        val scroll = ScrollView(c).apply {
+            isVerticalScrollBarEnabled = true
+            isFillViewport = false
+            clipToPadding = false
+            addView(
+                contentBox,
+                android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+
+        ViewCompat.setOnApplyWindowInsetsListener(scroll) { _, insets ->
+            val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            contentBox.setPadding(
+                SahlUi.dp(c, 20f) + nav.left,
+                SahlUi.dp(c, 4f),
+                SahlUi.dp(c, 20f) + nav.right,
+                baseBottomPad + nav.bottom
+            )
+            insets
+        }
+
+        sheet.addView(
+            scroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
 
         d.setOnDismissListener {
             dialog = null
@@ -628,7 +670,7 @@ class CameraHealthSheet(
         dialog = d
         renderItems()
         d.show()
-        ViewCompat.requestApplyInsets(sheet)
+        ViewCompat.requestApplyInsets(scroll)
         startExtensionProbeIfNeeded()
     }
 
@@ -666,8 +708,7 @@ class CameraHealthSheet(
         val c = activity
         val prefs = Prefs(c)
         val readyLabel = SahlUi.tr(c, "Ready", "جاهز")
-        val needsLabel = SahlUi.tr(c, "Needs setup", "يحتاج إعداد")
-        val optionalLabel = SahlUi.tr(c, "Optional", "اختياري")
+        val setupLabel = SahlUi.tr(c, "Setup", "إعداد")
         val infoLabel = SahlUi.tr(c, "Info", "معلومات")
 
         val items = ArrayList<CameraHealthCheck.Item>(7)
@@ -683,7 +724,7 @@ class CameraHealthSheet(
                 if (cameraOk) "تم منح إذن الكاميرا" else "مطلوب لالتقاط الصور وتسجيل الفيديو"
             ),
             status = if (cameraOk) CameraHealthCheck.Status.READY else CameraHealthCheck.Status.NEEDS_SETUP,
-            badgeText = if (cameraOk) readyLabel else needsLabel,
+            badgeText = if (cameraOk) readyLabel else setupLabel,
             fixAction = if (cameraOk) null else { { requestOrOpenSettings(arrayOf(Manifest.permission.CAMERA)) } }
         )
 
@@ -698,23 +739,22 @@ class CameraHealthSheet(
                 if (micOk) "تسجيل الصوت جاهز للفيديو" else "مطلوب لتسجيل الصوت مع الفيديو"
             ),
             status = if (micOk) CameraHealthCheck.Status.READY else CameraHealthCheck.Status.NEEDS_SETUP,
-            badgeText = if (micOk) readyLabel else needsLabel,
+            badgeText = if (micOk) readyLabel else setupLabel,
             fixAction = if (micOk) null else { { requestOrOpenSettings(arrayOf(Manifest.permission.RECORD_AUDIO)) } }
         )
 
-        // 3. Recent Photos Thumbnail Access
-        val mediaOk = CameraHealthCheck.hasMediaReadAccess(c)
+        // 3. Privacy Storage (Scoped)
         items += CameraHealthCheck.Item(
             id = "media",
-            title = SahlUi.tr(c, "Recent Photos Thumbnail Access", "معاينة الصور الحديثة"),
+            title = SahlUi.tr(c, "Privacy Storage (Scoped)", "التخزين الخاص (Scoped)"),
             detail = SahlUi.tr(
                 c,
-                if (mediaOk) "Thumbnail preview access granted" else "Shows your latest shot in the viewfinder",
-                if (mediaOk) "تم منح إذن معاينة الصور" else "يعرض آخر لقطة في معاينة الكاميرا"
+                "Saves & previews shots without full gallery access",
+                "يحفظ ويعاين اللقطات دون الحاجة للوصول الكامل للمعرض"
             ),
-            status = if (mediaOk) CameraHealthCheck.Status.READY else CameraHealthCheck.Status.NEEDS_SETUP,
-            badgeText = if (mediaOk) readyLabel else needsLabel,
-            fixAction = if (mediaOk) null else { { requestOrOpenSettings(CameraHealthCheck.mediaReadPermissions()) } }
+            status = CameraHealthCheck.Status.READY,
+            badgeText = readyLabel,
+            fixAction = null
         )
 
         // 4. Location Tagging (GPS)
@@ -726,7 +766,7 @@ class CameraHealthSheet(
                 title = SahlUi.tr(c, "Location Tagging (GPS)", "وسم الموقع (GPS)"),
                 detail = SahlUi.tr(c, "Optional / Off in settings", "اختياري / متوقف في الإعدادات"),
                 status = CameraHealthCheck.Status.NEUTRAL,
-                badgeText = optionalLabel,
+                badgeText = infoLabel,
                 fixAction = null
             )
         } else if (gpsOk) {
@@ -748,7 +788,7 @@ class CameraHealthSheet(
                     "وسم الموقع مفعّل لكن إذن الموقع غير ممنوح"
                 ),
                 status = CameraHealthCheck.Status.NEEDS_SETUP,
-                badgeText = needsLabel,
+                badgeText = setupLabel,
                 fixAction = {
                     requestOrOpenSettings(
                         arrayOf(
@@ -771,7 +811,7 @@ class CameraHealthSheet(
                 if (batteryOk) "غير مقيد لحفظ صور HD وBurst وRAW" else "يمنع تقييد النظام أثناء حفظ صور HD وBurst وRAW"
             ),
             status = if (batteryOk) CameraHealthCheck.Status.READY else CameraHealthCheck.Status.NEEDS_SETUP,
-            badgeText = if (batteryOk) readyLabel else needsLabel,
+            badgeText = if (batteryOk) readyLabel else setupLabel,
             fixAction = if (batteryOk) null else { { CameraHealthCheck.openBatteryOptimizationSettings(c) } }
         )
 
@@ -854,7 +894,11 @@ class CameraHealthSheet(
 
             val textCol = LinearLayout(c).apply {
                 orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f
+                ).apply {
                     marginEnd = SahlUi.dp(c, 10f)
                 }
             }
@@ -876,6 +920,10 @@ class CameraHealthSheet(
             val rightCol = LinearLayout(c).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
             }
 
             val (badgeFill, badgeFg) = when (item.status) {
@@ -886,12 +934,22 @@ class CameraHealthSheet(
             val badge = TextView(c).apply {
                 text = item.badgeText
                 textSize = 11.5f
+                isSingleLine = true
+                maxLines = 1
+                ellipsize = null
+                gravity = Gravity.CENTER
                 setTextColor(badgeFg)
                 SahlUi.applyFont(this, bold = true)
                 background = SahlUi.roundedDrawable(badgeFill, SahlUi.dpF(c, 10f))
                 setPadding(SahlUi.dp(c, 9f), SahlUi.dp(c, 4f), SahlUi.dp(c, 9f), SahlUi.dp(c, 4f))
             }
-            rightCol.addView(badge)
+            rightCol.addView(
+                badge,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
 
             val fix = item.fixAction
             if (fix != null) {
@@ -901,19 +959,31 @@ class CameraHealthSheet(
                     style = SahlUi.PillStyle.TONAL
                 ) { fix() }.apply {
                     textSize = 12.5f
+                    isSingleLine = true
+                    maxLines = 1
+                    ellipsize = null
                     minHeight = SahlUi.dp(c, 32f)
                     setPadding(SahlUi.dp(c, 12f), SahlUi.dp(c, 5f), SahlUi.dp(c, 12f), SahlUi.dp(c, 5f))
                 }
                 rightCol.addView(
                     fixBtn,
-                    LinearLayout.LayoutParams(-2, -2).apply {
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
                         topMargin = SahlUi.dp(c, 6f)
                     }
                 )
             }
 
             row.addView(rightCol)
-            container.addView(row)
+            container.addView(
+                row,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
             if (index < items.lastIndex) {
                 container.addView(SahlUi.divider(c))
             }
