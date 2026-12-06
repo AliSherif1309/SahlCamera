@@ -220,44 +220,46 @@ object CameraBackup {
         return ParseResult.Success(restored, schemaVersion, exportedAtMs)
     }
 
-    private fun decodeTypedValue(type: String, rawVal: Any): Any? = when (type) {
-        TYPE_BOOLEAN -> rawVal as? Boolean
-        TYPE_INT -> when (rawVal) {
-            is Int -> rawVal
-            is Long -> if (rawVal in Int.MIN_VALUE..Int.MAX_VALUE) rawVal.toInt() else null
-            is Number -> {
-                val d = rawVal.toDouble()
-                if (d.isFinite() && d == d.toInt().toDouble()) d.toInt() else null
+    private fun decodeTypedValue(type: String, rawVal: Any): Any? {
+        return when (type) {
+            TYPE_BOOLEAN -> rawVal as? Boolean
+            TYPE_INT -> when (rawVal) {
+                is Int -> rawVal
+                is Long -> if (rawVal in Int.MIN_VALUE..Int.MAX_VALUE) rawVal.toInt() else null
+                is Number -> {
+                    val d = rawVal.toDouble()
+                    if (d.isFinite() && d == d.toInt().toDouble()) d.toInt() else null
+                }
+                else -> null
+            }
+            TYPE_LONG -> when (rawVal) {
+                is Long -> rawVal
+                is Int -> rawVal.toLong()
+                is Number -> {
+                    val d = rawVal.toDouble()
+                    if (d.isFinite() && d == d.toLong().toDouble()) d.toLong() else null
+                }
+                else -> null
+            }
+            TYPE_FLOAT -> if (rawVal is Number) {
+                val f = rawVal.toFloat()
+                if (f.isFinite()) f else null
+            } else {
+                null
+            }
+            TYPE_STRING -> rawVal as? String
+            TYPE_STRING_SET -> if (rawVal is JSONArray) {
+                val out = LinkedHashSet<String>(rawVal.length())
+                for (i in 0 until rawVal.length()) {
+                    val elem = rawVal.opt(i) as? String ?: return null
+                    out.add(elem)
+                }
+                out
+            } else {
+                null
             }
             else -> null
         }
-        TYPE_LONG -> when (rawVal) {
-            is Long -> rawVal
-            is Int -> rawVal.toLong()
-            is Number -> {
-                val d = rawVal.toDouble()
-                if (d.isFinite() && d == d.toLong().toDouble()) d.toLong() else null
-            }
-            else -> null
-        }
-        TYPE_FLOAT -> if (rawVal is Number) {
-            val f = rawVal.toFloat()
-            if (f.isFinite()) f else null
-        } else {
-            null
-        }
-        TYPE_STRING -> rawVal as? String
-        TYPE_STRING_SET -> if (rawVal is JSONArray) {
-            val out = LinkedHashSet<String>(rawVal.length())
-            for (i in 0 until rawVal.length()) {
-                val elem = rawVal.opt(i) as? String ?: return null
-                out.add(elem)
-            }
-            out
-        } else {
-            null
-        }
-        else -> null
     }
 
     /**
