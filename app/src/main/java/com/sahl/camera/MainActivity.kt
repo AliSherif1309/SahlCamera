@@ -29,6 +29,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.view.GestureDetector
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.OrientationEventListener
@@ -47,20 +48,28 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
+import androidx.camera.extensions.ExtensionMode
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import java.io.File
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+import kotlin.math.ln
 
 class MainActivity : ComponentActivity() {
     private lateinit var prefs: Prefs
     private lateinit var qrHistory: QrHistoryStore
     private lateinit var previewView: PreviewView
     private lateinit var overlayView: GridOverlayView
+    private lateinit var focusRingView: FocusRingView
     private lateinit var cameraEngine: CameraEngine
     private val shutterAudio = MediaSaver.ShutterAudio()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val backgroundExecutor: ExecutorService = Executors.newFixedThreadPool(2)
 
     private lateinit var permissionOverlay: LinearLayout
     private lateinit var viewfinderFrame: FrameLayout
@@ -78,8 +87,11 @@ class MainActivity : ComponentActivity() {
     private lateinit var btnQrHistory: TextView
     private lateinit var btnSettings: TextView
     private lateinit var qrBanner: TextView
+    private lateinit var aeAfLockPill: TextView
+    private lateinit var focusHintPill: TextView
     private var lastQrText: String? = null
     private val hideQrRunnable = Runnable { if (::qrBanner.isInitialized) qrBanner.visibility = View.GONE }
+    private val hideFocusHintRunnable = Runnable { if (::focusHintPill.isInitialized) focusHintPill.visibility = View.GONE }
 
     private lateinit var screenFlashOverlay: View
     private var savedScreenBrightness: Float = -1f
@@ -101,10 +113,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var exposureContainer: LinearLayout
     private lateinit var exposureSeek: SeekBar
 
+    private data class ZoomPreset(val label: String, val ratio: Float)
     private lateinit var zoomBar: LinearLayout
-    private lateinit var zoomUltra: TextView
-    private lateinit var zoom1x: TextView
-    private lateinit var zoom2x: TextView
+    private var zoomPresets: List<ZoomPreset> = emptyList()
+    private val zoomPillViews = mutableListOf<TextView>()
 
     private lateinit var tabPhoto: TextView
     private lateinit var tabVideo: TextView
@@ -138,6 +150,7 @@ class MainActivity : ComponentActivity() {
     private var minZoom = 1f
     private var maxZoom = 4f
     private var exposureMin = 0
+    private var exposureMax = 0
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -155,7 +168,6 @@ class MainActivity : ComponentActivity() {
         SahlCore.catchCrashes(this)
         prefs = Prefs(this)
         qrHistory = QrHistoryStore(this)
-        if (prefs.photoMode == PhotoQualityMode.HDR) prefs.photoMode = PhotoQualityMode.QUALITY
         shutterAudio.preload()
         UpdatePrompt.checkOnStart(this)
 
@@ -174,10 +186,11 @@ class MainActivity : ComponentActivity() {
             onZoomRangeChanged = { minZ, maxZ, curZ ->
                 minZoom = minZ
                 maxZoom = maxZ
-                updateZoomPills(curZ)
+                rebuildZoomPills(minZ, maxZ, curZ)
             }
             onExposureRangeChanged = { minI, maxI, curI ->
                 exposureMin = minI
+                exposureMax = maxI
                 val span = (maxI - minI).coerceAtLeast(0)
                 if (span > 0) {
                     exposureSeek.max = span
@@ -187,6 +200,15 @@ class MainActivity : ComponentActivity() {
                     exposureContainer.visibility = View.GONE
                 }
             }
+            onExposureIndexChanged = { curI ->
+                val span = (exposureMax - exposureMin).coerceAtLeast(0)
+                if (span > 0) {
+                    exposureSeek.progress = (curI - exposureMin).coerceIn(0, span)
+                }
+            }
+            onAeAfLockChanged = { locked ->
+                updateAeAfLockUi(locked)
+            }
             onRecordingStateChanged = { rec, paused, sec, amp ->
                 isRecording = rec
                 isPaused = paused
@@ -194,16 +216,31 @@ class MainActivity : ComponentActivity() {
             }
             onExtensionsProbed = {
                 refreshTopBarLabels()
+                if (!isVideoMode) {
+                    val needsHdrRebind = prefs.photoMode == PhotoQualityMode.HDR &&
+                        cameraEngine.isHdrSupported &&
+                        cameraEngine.activeExtensionMode != ExtensionMode.HDR
+                    val needsNightRebind = prefs.photoMode == PhotoQualityMode.NIGHT &&
+                        cameraEngine.isNightSupported &&
+                        cameraEngine.activeExtensionMode != ExtensionMode.NIGHT
+                    if (needsHdrRebind || needsNightRebind) {
+                        rebindCamera()
+                    }
+                }
             }
             onProCapabilitiesChanged = { caps ->
                 proCaps = caps
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     refreshTopBarLabels()
                     rebuildProControls()
                 }
             }
             onVideoCapabilitiesChanged = { _, _ ->
-                runOnUiThread { refreshTopBarLabels() }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    refreshTopBarLabels()
+                }
             }
             onHistogramUpdated = { bins ->
                 if (::histogramView.isInitialized) histogramView.updateBins(bins)
@@ -213,7 +250,9 @@ class MainActivity : ComponentActivity() {
                 showQrBanner(text)
             }
             onError = { msg ->
-                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                }
             }
         }
 
@@ -279,12 +318,23 @@ class MainActivity : ComponentActivity() {
         burstRunnable = null
         burstStopRunnable?.let { mainHandler.removeCallbacks(it) }
         burstStopRunnable = null
+        mainHandler.removeCallbacks(hideFocusHintRunnable)
         currentBurstSession?.requestCleanup()
         currentBurstSession = null
         countDownTimer?.cancel()
         shutterAudio.release()
         cameraEngine.release()
+        backgroundExecutor.shutdown()
         super.onDestroy()
+    }
+
+    private fun submitBackground(task: () -> Unit) {
+        if (backgroundExecutor.isShutdown || isFinishing || isDestroyed) return
+        try {
+            backgroundExecutor.execute(task)
+        } catch (_: RejectedExecutionException) {
+            // Activity shutting down
+        }
     }
 
     private fun hasCameraPermission(): Boolean =
@@ -380,7 +430,10 @@ class MainActivity : ComponentActivity() {
         }
         viewfinderFrame.addView(overlayView, FrameLayout.LayoutParams(-1, -1))
 
-        // Pinch-to-zoom + Tap-to-focus + Double-tap flip
+        focusRingView = FocusRingView(this)
+        viewfinderFrame.addView(focusRingView, FrameLayout.LayoutParams(-1, -1))
+
+        // Pinch-to-zoom + Tap-to-focus + Long-press AE/AF lock + Double-tap flip
         val scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 val next = (cameraEngine.getCurrentZoom() * detector.scaleFactor).coerceIn(minZoom, maxZoom)
@@ -391,9 +444,32 @@ class MainActivity : ComponentActivity() {
         })
         val gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                overlayView.showFocusRing(e.x, e.y)
-                cameraEngine.tapToFocus(e.x, e.y)
+                if (cameraEngine.isManualFocusActive()) {
+                    showFocusHint("Manual focus active")
+                    return true
+                }
+                focusRingView.showSearching(e.x, e.y)
+                cameraEngine.tapToFocus(e.x, e.y) { focused ->
+                    if (!isFinishing && !isDestroyed) {
+                        focusRingView.showResult(e.x, e.y, focused)
+                    }
+                }
                 return true
+            }
+
+            override fun onLongPress(e: MotionEvent) {
+                if (scaleDetector.isInProgress) return
+                if (cameraEngine.isManualFocusActive()) {
+                    showFocusHint("Manual focus active")
+                    return
+                }
+                previewView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                focusRingView.showLocked(e.x, e.y)
+                cameraEngine.lockFocusAndMetering(e.x, e.y) { _ ->
+                    if (!isFinishing && !isDestroyed && !cameraEngine.isAeAfLocked) {
+                        focusRingView.hide()
+                    }
+                }
             }
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
@@ -560,6 +636,52 @@ class MainActivity : ComponentActivity() {
             }
         )
 
+        // Compact AE/AF LOCK pill (tap to unlock)
+        aeAfLockPill = TextView(this).apply {
+            text = "AE/AF LOCK"
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#D4AF37"))
+            setPadding((12 * dp).toInt(), (5 * dp).toInt(), (12 * dp).toInt(), (5 * dp).toInt())
+            background = GradientDrawable().apply {
+                setColor(Color.argb(200, 20, 20, 20))
+                setStroke((1.5f * dp).toInt().coerceAtLeast(1), Color.parseColor("#D4AF37"))
+                cornerRadius = 14 * dp
+            }
+            visibility = View.GONE
+            setOnClickListener {
+                cameraEngine.cancelFocusAndMetering()
+                focusRingView.hide()
+            }
+        }
+        viewfinderFrame.addView(
+            aeAfLockPill,
+            FrameLayout.LayoutParams(-2, -2).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                topMargin = (12 * dp).toInt()
+            }
+        )
+
+        // Non-intrusive focus hint pill (e.g. "Manual focus active")
+        focusHintPill = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding((12 * dp).toInt(), (5 * dp).toInt(), (12 * dp).toInt(), (5 * dp).toInt())
+            background = GradientDrawable().apply {
+                setColor(Color.argb(190, 20, 20, 20))
+                cornerRadius = 14 * dp
+            }
+            visibility = View.GONE
+        }
+        viewfinderFrame.addView(
+            focusHintPill,
+            FrameLayout.LayoutParams(-2, -2).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                topMargin = (12 * dp).toInt()
+            }
+        )
+
         // Histogram overlay (top-end of viewfinder)
         histogramView = HistogramView(this).apply { visibility = View.GONE }
         viewfinderFrame.addView(
@@ -662,35 +784,12 @@ class MainActivity : ComponentActivity() {
             setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (20 * dp).toInt())
         }
 
-        // Zoom Pills
+        // Zoom Pills (built dynamically from cameraInfo.zoomState)
         zoomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        fun zoomPill(label: String, targetZoom: () -> Float): TextView = TextView(this).apply {
-            text = label
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                setColor(Color.argb(150, 35, 35, 35))
-                cornerRadius = 16 * dp
-            }
-            setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
-            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginStart = (4 * dp).toInt(); marginEnd = (4 * dp).toInt() }
-            setOnClickListener {
-                val z = targetZoom().coerceIn(minZoom, maxZoom)
-                cameraEngine.setZoomRatio(z)
-                updateZoomPills(z)
-            }
-        }
-        zoomUltra = zoomPill("0.6×") { minZoom }
-        zoom1x = zoomPill("1×") { 1f }
-        zoom2x = zoomPill("2×") { 2f }
-        zoomBar.addView(zoomUltra)
-        zoomBar.addView(zoom1x)
-        zoomBar.addView(zoom2x)
+        rebuildZoomPills(minZoom, maxZoom, 1f)
 
         // Pro Manual Control Strip (collapsible)
         proPanel = LinearLayout(this).apply {
@@ -951,6 +1050,7 @@ class MainActivity : ComponentActivity() {
 
     private fun cyclePhotoMode() {
         val available = mutableListOf(PhotoQualityMode.QUALITY)
+        if (cameraEngine.isHdrSupported) available.add(PhotoQualityMode.HDR)
         if (cameraEngine.isNightSupported) available.add(PhotoQualityMode.NIGHT)
         available.add(PhotoQualityMode.FAST)
         val idx = available.indexOf(prefs.photoMode)
@@ -1015,13 +1115,31 @@ class MainActivity : ComponentActivity() {
 
     private fun showQrBanner(text: String) {
         runOnUiThread {
-            if (!::qrBanner.isInitialized) return@runOnUiThread
+            if (isFinishing || isDestroyed || !::qrBanner.isInitialized) return@runOnUiThread
             lastQrText = text
             qrBanner.text = "🔍 ${QrDecoder.parseQrSummary(text)}"
             qrBanner.visibility = View.VISIBLE
             qrBanner.removeCallbacks(hideQrRunnable)
             qrBanner.postDelayed(hideQrRunnable, 4000L)
         }
+    }
+
+    private fun updateAeAfLockUi(locked: Boolean) {
+        if (isFinishing || isDestroyed) return
+        if (::aeAfLockPill.isInitialized) {
+            aeAfLockPill.visibility = if (locked) View.VISIBLE else View.GONE
+        }
+        if (!locked && ::focusRingView.isInitialized) {
+            focusRingView.hideIfLocked()
+        }
+    }
+
+    private fun showFocusHint(message: String) {
+        if (isFinishing || isDestroyed || !::focusHintPill.isInitialized) return
+        focusHintPill.text = message
+        focusHintPill.visibility = View.VISIBLE
+        mainHandler.removeCallbacks(hideFocusHintRunnable)
+        mainHandler.postDelayed(hideFocusHintRunnable, 1500L)
     }
 
     private fun showQrDialog(text: String) {
@@ -1209,16 +1327,65 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun updateZoomPills(currentZoom: Float) {
-        val accent = Color.parseColor("#0E6B4E")
-        zoomUltra.visibility = if (minZoom < 0.85f) View.VISIBLE else View.GONE
-        zoom2x.visibility = if (maxZoom >= 2f) View.VISIBLE else View.GONE
+    private fun buildZoomPresets(minZ: Float, maxZ: Float): List<ZoomPreset> {
+        val list = mutableListOf<ZoomPreset>()
+        if (minZ < 0.85f) list.add(ZoomPreset("0.6×", minZ))
+        list.add(ZoomPreset("1×", 1f.coerceIn(minZ, maxZ)))
+        if (maxZ >= 2f) list.add(ZoomPreset("2×", 2f))
+        if (maxZ >= 3f) list.add(ZoomPreset("3×", 3f))
+        if (maxZ >= 5f) list.add(ZoomPreset("5×", 5f))
+        return list
+    }
 
+    private fun rebuildZoomPills(minZ: Float, maxZ: Float, currentZoom: Float) {
+        if (!::zoomBar.isInitialized) return
+        val nextPresets = buildZoomPresets(minZ, maxZ)
+        if (nextPresets != zoomPresets) {
+            zoomPresets = nextPresets
+            zoomBar.removeAllViews()
+            zoomPillViews.clear()
+            val dp = resources.displayMetrics.density
+            for (preset in zoomPresets) {
+                val pill = TextView(this).apply {
+                    text = preset.label
+                    textSize = 12f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                    background = GradientDrawable().apply {
+                        setColor(Color.argb(140, 35, 35, 35))
+                        cornerRadius = 16 * dp
+                    }
+                    setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+                    layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                        marginStart = (4 * dp).toInt()
+                        marginEnd = (4 * dp).toInt()
+                    }
+                    setOnClickListener {
+                        val z = preset.ratio.coerceIn(minZoom, maxZoom)
+                        cameraEngine.setZoomRatio(z)
+                        updateZoomPills(z)
+                    }
+                }
+                zoomPillViews.add(pill)
+                zoomBar.addView(pill)
+            }
+        }
+        updateZoomPills(currentZoom)
+    }
+
+    private fun updateZoomPills(currentZoom: Float) {
+        if (zoomPresets.isEmpty() || zoomPillViews.size != zoomPresets.size) return
+        val accent = Color.parseColor("#0E6B4E")
         val activeBg = Color.argb(220, Color.red(accent), Color.green(accent), Color.blue(accent))
         val idleBg = Color.argb(140, 35, 35, 35)
-        (zoomUltra.background as? GradientDrawable)?.setColor(if (currentZoom < 0.85f) activeBg else idleBg)
-        (zoom1x.background as? GradientDrawable)?.setColor(if (currentZoom in 0.85f..1.6f) activeBg else idleBg)
-        (zoom2x.background as? GradientDrawable)?.setColor(if (currentZoom > 1.6f) activeBg else idleBg)
+        val safeZoom = currentZoom.coerceAtLeast(0.01f)
+        val activeIdx = zoomPresets.indices.minByOrNull { idx ->
+            abs(ln(safeZoom.toDouble()) - ln(zoomPresets[idx].ratio.coerceAtLeast(0.01f).toDouble()))
+        } ?: 0
+        for (i in zoomPillViews.indices) {
+            (zoomPillViews[i].background as? GradientDrawable)?.setColor(if (i == activeIdx) activeBg else idleBg)
+        }
     }
 
     private fun updateRecordingUi(durationSec: Long, audioAmplitude: Double = 0.0) {
@@ -1357,6 +1524,7 @@ class MainActivity : ComponentActivity() {
             return
         }
 
+        val shouldEnhanceHd = prefs.photoMode == PhotoQualityMode.QUALITY
         val loc = if (prefs.saveLocation && !prefs.stripMetadata) getLastKnownLocation() else null
         if (!isExternalImageIntent) {
             pendingPhotoSaves++
@@ -1371,7 +1539,7 @@ class MainActivity : ComponentActivity() {
                 pendingPhotoSaves = (pendingPhotoSaves - 1).coerceAtLeast(0)
                 lastMediaUri = uri
                 lastMediaIsVideo = false
-                if (prefs.photoMode == PhotoQualityMode.FAST && prefs.aspectRatio != PhotoAspectRatio.RATIO_1_1) {
+                if (!shouldEnhanceHd && prefs.aspectRatio != PhotoAspectRatio.RATIO_1_1) {
                     updateThumbnailFromUri(uri, false)
                 } else if (proState.enabled && proState.captureRaw) {
                     updateThumbnailFromUri(uri, false)
@@ -1413,7 +1581,7 @@ class MainActivity : ComponentActivity() {
             folder = prefs.saveFolder,
             mirrorFront = prefs.mirrorFront,
             location = loc,
-            enhanceHd = prefs.photoMode != PhotoQualityMode.FAST,
+            enhanceHd = shouldEnhanceHd,
             stripMetadata = prefs.stripMetadata,
             cropToSquare = prefs.aspectRatio == PhotoAspectRatio.RATIO_1_1,
             onQuickThumbnail = { bmp -> if (!isDestroyed && !isFinishing) btnThumbnail.setImageBitmap(bmp) },
@@ -1435,26 +1603,28 @@ class MainActivity : ComponentActivity() {
     private fun updateThumbnailFromUri(uri: Uri, isVideo: Boolean) {
         lastMediaUri = uri
         lastMediaIsVideo = isVideo
-        Thread {
+        submitBackground {
             val bmp = MediaSaver.loadThumbnailForUri(this, uri)
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 if (bmp != null) btnThumbnail.setImageBitmap(bmp)
                 else refreshThumbnail()
             }
-        }.start()
+        }
     }
 
     private fun refreshThumbnail() {
-        Thread {
+        submitBackground {
             val latest = MediaSaver.loadLatestMedia(this, prefs.saveFolder)
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 if (latest != null) {
                     lastMediaUri = latest.uri
                     lastMediaIsVideo = latest.isVideo
                     btnThumbnail.setImageBitmap(latest.thumbnail)
                 }
             }
-        }.start()
+        }
     }
 
     private fun openLastMedia() {
@@ -1774,6 +1944,7 @@ class MainActivity : ComponentActivity() {
                                     return@takeBurstFrame
                                 }
                                 runOnUiThread {
+                                    if (isFinishing || isDestroyed) return@runOnUiThread
                                     if (currentBurstSession === session && burstActive.get()) {
                                         shutterAudio.playShutter(prefs.shutterSound)
                                         burstBadge.text = getString(R.string.burst_count, written.index)
@@ -1894,7 +2065,7 @@ class MainActivity : ComponentActivity() {
         }
 
         fun saveFrames(toSave: List<BurstFrame>) {
-            Thread {
+            submitBackground {
                 var lastUri: Uri? = null
                 try {
                     for (f in toSave) {
@@ -1908,7 +2079,7 @@ class MainActivity : ComponentActivity() {
                             location = loc,
                             stripMetadata = prefs.stripMetadata,
                             cropToSquare = prefs.aspectRatio == PhotoAspectRatio.RATIO_1_1,
-                            applyEnhancement = prefs.photoMode != PhotoQualityMode.FAST
+                            applyEnhancement = prefs.photoMode == PhotoQualityMode.QUALITY
                         )
                         if (u != null) lastUri = u
                     }
@@ -1916,13 +2087,14 @@ class MainActivity : ComponentActivity() {
                     session.requestCleanup()
                 }
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     if (currentBurstSession === session) currentBurstSession = null
                     if (lastUri != null) {
                         updateThumbnailFromUri(lastUri, false)
                         Toast.makeText(this, getString(R.string.saved_photo), Toast.LENGTH_SHORT).show()
                     }
                 }
-            }.start()
+            }
         }
 
         AlertDialog.Builder(this)
@@ -1939,6 +2111,107 @@ class MainActivity : ComponentActivity() {
             }
             .setOnCancelListener { cleanupThisSession() }
             .show()
+    }
+
+    private class FocusRingView(context: android.content.Context) : View(context) {
+        private enum class State { HIDDEN, SEARCHING, SUCCESS, FAILED, LOCKED }
+
+        private val dp = resources.displayMetrics.density
+        private var state = State.HIDDEN
+        private var cx = -1f
+        private var cy = -1f
+
+        private val outerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2.5f * dp
+        }
+        private val innerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.25f * dp
+        }
+        private val hideRunnable = Runnable {
+            if (state != State.LOCKED) {
+                state = State.HIDDEN
+                invalidate()
+            }
+        }
+
+        fun showSearching(x: Float, y: Float) {
+            removeCallbacks(hideRunnable)
+            cx = x
+            cy = y
+            state = State.SEARCHING
+            invalidate()
+        }
+
+        fun showResult(x: Float, y: Float, focused: Boolean) {
+            removeCallbacks(hideRunnable)
+            cx = x
+            cy = y
+            state = if (focused) State.SUCCESS else State.FAILED
+            invalidate()
+            postDelayed(hideRunnable, if (focused) 1000L else 900L)
+        }
+
+        fun showLocked(x: Float, y: Float) {
+            removeCallbacks(hideRunnable)
+            cx = x
+            cy = y
+            state = State.LOCKED
+            invalidate()
+        }
+
+        fun hideIfLocked() {
+            if (state == State.LOCKED) {
+                hide()
+            }
+        }
+
+        fun hide() {
+            removeCallbacks(hideRunnable)
+            state = State.HIDDEN
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (state == State.HIDDEN || cx < 0f || cy < 0f) return
+            val radius = when (state) {
+                State.SEARCHING -> 34f * dp
+                State.SUCCESS -> 28f * dp
+                State.FAILED -> 30f * dp
+                State.LOCKED -> 30f * dp
+                State.HIDDEN -> return
+            }
+            when (state) {
+                State.SEARCHING -> {
+                    outerPaint.color = Color.argb(235, 255, 255, 255)
+                    innerPaint.color = Color.argb(140, 255, 255, 255)
+                }
+                State.SUCCESS -> {
+                    outerPaint.color = Color.parseColor("#10B981")
+                    innerPaint.color = Color.argb(220, 255, 255, 255)
+                }
+                State.FAILED -> {
+                    outerPaint.color = Color.parseColor("#F59E0B")
+                    innerPaint.color = Color.argb(180, 255, 255, 255)
+                }
+                State.LOCKED -> {
+                    outerPaint.color = Color.parseColor("#D4AF37")
+                    innerPaint.color = Color.argb(210, 212, 175, 55)
+                }
+                State.HIDDEN -> return
+            }
+            canvas.drawCircle(cx, cy, radius, outerPaint)
+            canvas.drawCircle(cx, cy, radius - 3.5f * dp, innerPaint)
+            if (state == State.LOCKED) {
+                val tick = 5f * dp
+                canvas.drawLine(cx - radius, cy, cx - radius + tick, cy, outerPaint)
+                canvas.drawLine(cx + radius - tick, cy, cx + radius, cy, outerPaint)
+                canvas.drawLine(cx, cy - radius, cx, cy - radius + tick, outerPaint)
+                canvas.drawLine(cx, cy + radius - tick, cx, cy + radius, outerPaint)
+            }
+        }
     }
 
     private class MicMeterView(context: android.content.Context) : View(context) {

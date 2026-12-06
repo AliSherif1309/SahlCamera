@@ -44,6 +44,37 @@ object HdEnhancer {
         return 1.0f - t * 0.16f // 1.00 -> 0.84
     }
 
+    /**
+     * Builds a highlight-safe 256-entry tone LUT:
+     *  - Lifts shadows/midtones with adaptive gamma and subtle S-curve contrast.
+     *  - Smoothly tapers lift/contrast out above 0.65 so highlights are not pushed upward.
+     *  - Applies a gentle C1 soft-knee roll-off above 0.82 so bright lights and signs
+     *    retain gradation instead of clipping to flat white.
+     */
+    fun buildToneLut(gamma: Float): IntArray {
+        val highlightStart = 0.65f
+        val knee = 0.82f
+        val maxVal = 248
+        return IntArray(256) { v ->
+            val x = v / 255f
+            val rawLifted = if (gamma < 0.999f) x.toDouble().pow(gamma.toDouble()).toFloat() else x
+            val hiT = ((x - highlightStart) / (1f - highlightStart)).coerceIn(0f, 1f)
+            val hiMask = hiT * hiT * (3f - 2f * hiT)
+            val lifted = rawLifted * (1f - hiMask) + x * hiMask
+            // Subtle S-curve contrast (15% blend, tapered out in highlights)
+            val sCurve = lifted * lifted * (3f - 2f * lifted)
+            val sWeight = 0.15f * (1f - hiMask)
+            val contrasted = lifted * (1f - sWeight) + sCurve * sWeight
+            val rolled = if (contrasted > knee) {
+                val u = ((contrasted - knee) / (1f - knee)).coerceIn(0f, 1f)
+                knee + (1f - knee) * (u * (1f - 0.15f * u))
+            } else {
+                contrasted
+            }
+            (rolled * 255f).toInt().coerceIn(0, maxVal)
+        }
+    }
+
     fun enhancePixels(pixels: IntArray, width: Int, height: Int): IntArray {
         val count = width * height
         if (count == 0) return pixels
@@ -65,15 +96,8 @@ object HdEnhancer {
         val meanLuma = if (sampleCount > 0) lumaSum.toFloat() / sampleCount else 155f
         val gamma = computeAdaptiveGamma(meanLuma)
 
-        // 2. Build highlight-safe tone LUT
-        val toneLut = IntArray(256) { v ->
-            val x = v / 255f
-            val lifted = if (gamma < 0.999f) x.toDouble().pow(gamma.toDouble()).toFloat() else x
-            // Subtle S-curve contrast (15% blend)
-            val sCurve = lifted * lifted * (3f - 2f * lifted)
-            val blended = lifted * 0.85f + sCurve * 0.15f
-            (blended * 255f).toInt().coerceIn(0, 255)
-        }
+        // 2. Build highlight-safe tone LUT with gentle highlight roll-off
+        val toneLut = buildToneLut(gamma)
 
         // Apply tone curve in-place first (parallelized for large frames)
         if (count >= 250_000 && height >= workerCount) {
