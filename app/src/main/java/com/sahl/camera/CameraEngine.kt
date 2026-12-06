@@ -26,6 +26,7 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.ZoomState
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -42,9 +43,14 @@ import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.Observer
+import java.util.concurrent.CancellationException
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 class CameraEngine(
     private val context: Context,
@@ -102,8 +108,18 @@ class CameraEngine(
         private set
     var isAutoExtSupported: Boolean = false
         private set
+    var activeExtensionMode: Int? = null
+        private set
+    var isAeAfLocked: Boolean = false
+        private set
     var currentRotation: Int = Surface.ROTATION_0
         private set
+
+    private val focusRequestSeq = AtomicLong(0L)
+    private var observedZoomState: LiveData<ZoomState>? = null
+    private val zoomObserver = Observer<ZoomState> { zoom ->
+        onZoomRangeChanged?.invoke(zoom.minZoomRatio, zoom.maxZoomRatio, zoom.zoomRatio)
+    }
 
     fun setTargetRotation(rotation: Int) {
         currentRotation = rotation
@@ -123,6 +139,8 @@ class CameraEngine(
 
     var onZoomRangeChanged: ((minZoom: Float, maxZoom: Float, currentZoom: Float) -> Unit)? = null
     var onExposureRangeChanged: ((minIndex: Int, maxIndex: Int, currentIndex: Int) -> Unit)? = null
+    var onExposureIndexChanged: ((currentIndex: Int) -> Unit)? = null
+    var onAeAfLockChanged: ((locked: Boolean) -> Unit)? = null
     var onRecordingStateChanged: ((isRecording: Boolean, isPaused: Boolean, durationSec: Long, audioAmplitude: Double) -> Unit)? = null
     var onExtensionsProbed: (() -> Unit)? = null
     var onProCapabilitiesChanged: ((ProCapabilities) -> Unit)? = null
@@ -236,8 +254,17 @@ class CameraEngine(
             videoStabilization = videoStabilization,
             videoFps60 = videoFps60
         )
-        val (selector, activeExtensionMode) = resolveEffectiveSelectorWithFlag(photoMode)
-        val usingExtension = activeExtensionMode != null
+        observedZoomState?.removeObserver(zoomObserver)
+        observedZoomState = null
+        focusRequestSeq.incrementAndGet()
+        if (isAeAfLocked) {
+            isAeAfLocked = false
+            onAeAfLockChanged?.invoke(false)
+        }
+        userAdjustedExposure = false
+        val (selector, resolvedExtensionMode) = resolveEffectiveSelectorWithFlag(photoMode)
+        activeExtensionMode = resolvedExtensionMode
+        val usingExtension = resolvedExtensionMode != null
         val rotation = previewView.display?.rotation ?: Surface.ROTATION_0
 
         val aspectStrategy = if (isVideoMode || aspectRatio == PhotoAspectRatio.RATIO_16_9 || aspectRatio == PhotoAspectRatio.FULL) {
@@ -415,10 +442,10 @@ class CameraEngine(
             imageCapture = ic
             videoCapture = null
 
-            val canBindAnalysis = if (activeExtensionMode != null) {
+            val canBindAnalysis = if (resolvedExtensionMode != null) {
                 val baseSelector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
                 try {
-                    extensionsManager?.isImageAnalysisSupported(baseSelector, activeExtensionMode) == true
+                    extensionsManager?.isImageAnalysisSupported(baseSelector, resolvedExtensionMode) == true
                 } catch (_: Exception) {
                     false
                 }
@@ -473,6 +500,8 @@ class CameraEngine(
 
         val info: CameraInfo? = camera?.cameraInfo
         if (info != null) {
+            observedZoomState = info.zoomState
+            info.zoomState.observe(lifecycleOwner, zoomObserver)
             val zoom = info.zoomState.value
             if (zoom != null) {
                 onZoomRangeChanged?.invoke(zoom.minZoomRatio, zoom.maxZoomRatio, zoom.zoomRatio)
@@ -588,6 +617,9 @@ class CameraEngine(
 
     fun getCurrentZoom(): Float = camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: 1f
 
+    fun isManualFocusActive(): Boolean =
+        !isVideoMode && currentProState.enabled && currentProState.focusDistance != null && proCapabilities.supportsManualFocus
+
     fun setExposureIndex(index: Int) {
         val exp = camera?.cameraInfo?.exposureState ?: return
         if (!exp.isExposureCompensationSupported) return
@@ -595,13 +627,90 @@ class CameraEngine(
         camera?.cameraControl?.setExposureCompensationIndex(clamped)
     }
 
-    fun tapToFocus(x: Float, y: Float) {
+    fun resetExposureCompensation() {
+        userAdjustedExposure = false
+        val exp = camera?.cameraInfo?.exposureState ?: return
+        if (!exp.isExposureCompensationSupported) return
+        val clamped = 0.coerceIn(exp.exposureCompensationRange.lower, exp.exposureCompensationRange.upper)
+        camera?.cameraControl?.setExposureCompensationIndex(clamped)
+        onExposureIndexChanged?.invoke(clamped)
+    }
+
+    fun tapToFocus(x: Float, y: Float, onResult: (Boolean) -> Unit = {}): Boolean {
+        if (isManualFocusActive()) return false
+        if (isAeAfLocked) {
+            isAeAfLocked = false
+            onAeAfLockChanged?.invoke(false)
+        }
+        resetExposureCompensation()
         val factory = previewView.meteringPointFactory
         val point = factory.createPoint(x, y)
         val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
-            .setAutoCancelDuration(3, TimeUnit.SECONDS)
+            .setAutoCancelDuration(5, TimeUnit.SECONDS)
             .build()
-        camera?.cameraControl?.startFocusAndMetering(action)
+        val seq = focusRequestSeq.incrementAndGet()
+        val future = camera?.cameraControl?.startFocusAndMetering(action)
+        if (future == null) {
+            onResult(false)
+            return true
+        }
+        future.addListener({
+            if (focusRequestSeq.get() != seq) return@addListener
+            val focused = try {
+                future.get().isFocusSuccessful
+            } catch (_: CancellationException) {
+                return@addListener
+            } catch (_: Exception) {
+                false
+            }
+            onResult(focused)
+        }, mainExecutor)
+        return true
+    }
+
+    fun lockFocusAndMetering(x: Float, y: Float, onResult: (Boolean) -> Unit = {}): Boolean {
+        if (isManualFocusActive()) return false
+        val factory = previewView.meteringPointFactory
+        val point = factory.createPoint(x, y)
+        val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+            .disableAutoCancel()
+            .build()
+        val seq = focusRequestSeq.incrementAndGet()
+        isAeAfLocked = true
+        onAeAfLockChanged?.invoke(true)
+        val future = camera?.cameraControl?.startFocusAndMetering(action)
+        if (future == null) {
+            isAeAfLocked = false
+            onAeAfLockChanged?.invoke(false)
+            onResult(false)
+            return true
+        }
+        future.addListener({
+            if (focusRequestSeq.get() != seq) return@addListener
+            try {
+                val result = future.get()
+                onResult(result.isFocusSuccessful)
+            } catch (_: CancellationException) {
+                // Superseded by a newer focus/cancel request
+            } catch (_: Exception) {
+                if (focusRequestSeq.get() == seq) {
+                    isAeAfLocked = false
+                    onAeAfLockChanged?.invoke(false)
+                    onResult(false)
+                }
+            }
+        }, mainExecutor)
+        return true
+    }
+
+    fun cancelFocusAndMetering() {
+        focusRequestSeq.incrementAndGet()
+        camera?.cameraControl?.cancelFocusAndMetering()
+        if (isAeAfLocked) {
+            isAeAfLocked = false
+            onAeAfLockChanged?.invoke(false)
+        }
+        resetExposureCompensation()
     }
 
     private fun retryInCompatMode(retryBlock: () -> Unit): Boolean {
@@ -666,7 +775,10 @@ class CameraEngine(
         }
         val effectiveLocation = if (stripMetadata) null else location
         val mirror = (lensFacing == CameraSelector.LENS_FACING_FRONT) && mirrorFront
-        if (enhanceHd || cropToSquare) {
+        val effectiveEnhanceHd = enhanceHd &&
+            activeExtensionMode != ExtensionMode.HDR &&
+            activeExtensionMode != ExtensionMode.NIGHT
+        if (effectiveEnhanceHd || cropToSquare) {
             try {
                 ic.takePicture(
                     captureExecutor,
@@ -685,7 +797,7 @@ class CameraEngine(
                                 location = effectiveLocation,
                                 stripMetadata = stripMetadata,
                                 cropToSquare = cropToSquare,
-                                applyEnhancement = enhanceHd
+                                applyEnhancement = effectiveEnhanceHd
                             )
                             mainExecutor.execute {
                                 if (uri != null) onSaved(uri) else onFailed("Save failed")
@@ -818,33 +930,41 @@ class CameraEngine(
         onFailed: (String) -> Unit
     ) {
         val provider = cameraProvider ?: return
+        if (captureExecutor.isShutdown) {
+            onFailed("Camera released")
+            return
+        }
         provider.unbindAll()
-        Thread {
-            val uri = RawCaptureHelper.captureDng(
-                context = context,
-                lensFacing = lensFacing,
-                rotationDegrees = when (currentRotation) {
-                    Surface.ROTATION_90 -> 90
-                    Surface.ROTATION_180 -> 180
-                    Surface.ROTATION_270 -> 270
-                    else -> 0
-                },
-                folder = folder,
-                location = location,
-                stripMetadata = stripMetadata,
-                proState = proState
-            )
-            mainExecutor.execute {
-                bindUseCases(
-                    provider = provider,
-                    photoMode = photoMode,
-                    videoResolution = videoResolution,
-                    flashMode = flashMode,
-                    aspectRatio = aspectRatio
+        try {
+            captureExecutor.execute {
+                val uri = RawCaptureHelper.captureDng(
+                    context = context,
+                    lensFacing = lensFacing,
+                    rotationDegrees = when (currentRotation) {
+                        Surface.ROTATION_90 -> 90
+                        Surface.ROTATION_180 -> 180
+                        Surface.ROTATION_270 -> 270
+                        else -> 0
+                    },
+                    folder = folder,
+                    location = location,
+                    stripMetadata = stripMetadata,
+                    proState = proState
                 )
-                if (uri != null) onSaved(uri) else onFailed("RAW capture failed")
+                mainExecutor.execute {
+                    bindUseCases(
+                        provider = provider,
+                        photoMode = photoMode,
+                        videoResolution = videoResolution,
+                        flashMode = flashMode,
+                        aspectRatio = aspectRatio
+                    )
+                    if (uri != null) onSaved(uri) else onFailed("RAW capture failed")
+                }
             }
-        }.start()
+        } catch (_: RejectedExecutionException) {
+            onFailed("Camera released")
+        }
     }
 
     fun takeVideoSnapshot(
@@ -1016,6 +1136,10 @@ class CameraEngine(
 
     fun release() {
         mainHandler.removeCallbacksAndMessages(null)
+        observedZoomState?.removeObserver(zoomObserver)
+        observedZoomState = null
+        focusRequestSeq.incrementAndGet()
+        isAeAfLocked = false
         activeRecording?.stop()
         activeRecording = null
         cameraProvider?.unbindAll()
