@@ -408,7 +408,7 @@ class CameraEngine(
             val captureMode = if (compatSafeCapture) {
                 ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
             } else {
-                selectCaptureMode(activeProvider, selector, photoMode)
+                selectCaptureMode(activeProvider, selector, photoMode, usingExtension)
             }
             val photoAspectStrategy = if (aspectRatio == PhotoAspectRatio.RATIO_16_9 || aspectRatio == PhotoAspectRatio.FULL) {
                 AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
@@ -430,7 +430,7 @@ class CameraEngine(
                 .setTargetRotation(currentRotation)
                 .setJpegQuality(if (photoMode == PhotoQualityMode.FAST || compatSafeCapture) 95 else 100)
 
-            if (photoMode != PhotoQualityMode.FAST && !usingExtension && !compatSafeCapture) {
+            if (photoMode == PhotoQualityMode.QUALITY && !usingExtension && !compatSafeCapture) {
                 Camera2Interop.Extender(icBuilder).apply {
                     val antibandingModes = chars?.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
                     if (antibandingModes?.contains(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO) == true) {
@@ -604,11 +604,11 @@ class CameraEngine(
     private fun selectCaptureMode(
         provider: ProcessCameraProvider,
         selector: CameraSelector,
-        photoMode: PhotoQualityMode
+        photoMode: PhotoQualityMode,
+        usingExtension: Boolean
     ): Int {
-        if (photoMode != PhotoQualityMode.FAST) {
-            return ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
-        }
+        if (photoMode == PhotoQualityMode.QUALITY) return ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+        if (usingExtension || currentProState.enabled) return ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
         return try {
             val info = provider.availableCameraInfos.firstOrNull { selector.filter(listOf(it)).isNotEmpty() }
             if (info != null && info.isZslSupported) {
@@ -788,6 +788,7 @@ class CameraEngine(
         stripMetadata: Boolean = false,
         cropToSquare: Boolean = false,
         onQuickThumbnail: (android.graphics.Bitmap) -> Unit = {},
+        onCaptureStarted: () -> Unit = {},
         onSaved: (Uri) -> Unit,
         onFailed: (String) -> Unit
     ) {
@@ -800,6 +801,7 @@ class CameraEngine(
             cropToSquare = cropToSquare,
             attempt = 0,
             onQuickThumbnail = onQuickThumbnail,
+            onCaptureStarted = onCaptureStarted,
             onSaved = onSaved,
             onFailed = onFailed
         )
@@ -814,6 +816,7 @@ class CameraEngine(
         cropToSquare: Boolean,
         attempt: Int,
         onQuickThumbnail: (android.graphics.Bitmap) -> Unit,
+        onCaptureStarted: () -> Unit = {},
         onSaved: (Uri) -> Unit,
         onFailed: (String) -> Unit
     ) {
@@ -831,6 +834,8 @@ class CameraEngine(
                 ic.takePicture(
                     captureExecutor,
                     object : ImageCapture.OnImageCapturedCallback() {
+                        override fun onCaptureStarted() { mainExecutor.execute { onCaptureStarted.invoke() } }
+
                         override fun onCaptureSuccess(image: ImageProxy) {
                             val (bytes, rot) = HdEnhancer.extractBytesAndClose(image)
                             HdEnhancer.decodeQuickThumbnail(bytes, rot, mirror)?.let { quick ->
@@ -864,7 +869,8 @@ class CameraEngine(
                                         cropToSquare = cropToSquare,
                                         attempt = 1,
                                         onQuickThumbnail = onQuickThumbnail,
-                                        onSaved = onSaved,
+                                        onCaptureStarted = onCaptureStarted,
+            onSaved = onSaved,
                                         onFailed = onFailed
                                     )
                                 }
@@ -893,6 +899,8 @@ class CameraEngine(
                 outputOptions,
                 mainExecutor,
                 object : ImageCapture.OnImageSavedCallback {
+                    override fun onCaptureStarted() { onCaptureStarted.invoke() }
+
                     override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                         val uri = outputFileResults.savedUri
                         if (uri != null) {
@@ -922,7 +930,8 @@ class CameraEngine(
                                     cropToSquare = cropToSquare,
                                     attempt = 1,
                                     onQuickThumbnail = onQuickThumbnail,
-                                    onSaved = onSaved,
+                                    onCaptureStarted = onCaptureStarted,
+            onSaved = onSaved,
                                     onFailed = onFailed
                                 )
                             }
@@ -977,7 +986,7 @@ class CameraEngine(
         onSaved: (Uri) -> Unit,
         onFailed: (String) -> Unit
     ) {
-        val provider = cameraProvider ?: return
+        val provider = cameraProvider ?: run { onFailed("Camera not ready"); return }
         if (captureExecutor.isShutdown) {
             onFailed("Camera released")
             return
@@ -1038,6 +1047,7 @@ class CameraEngine(
     fun takePhotoToUri(
         outputUri: Uri,
         mirrorFront: Boolean,
+        onCaptureStarted: () -> Unit = {},
         onSaved: (Uri) -> Unit,
         onFailed: (String) -> Unit
     ) {
@@ -1045,6 +1055,7 @@ class CameraEngine(
             outputUri = outputUri,
             mirrorFront = mirrorFront,
             attempt = 0,
+            onCaptureStarted = onCaptureStarted,
             onSaved = onSaved,
             onFailed = onFailed
         )
@@ -1054,6 +1065,7 @@ class CameraEngine(
         outputUri: Uri,
         mirrorFront: Boolean,
         attempt: Int,
+        onCaptureStarted: () -> Unit = {},
         onSaved: (Uri) -> Unit,
         onFailed: (String) -> Unit
     ) {
@@ -1080,6 +1092,8 @@ class CameraEngine(
                 outputOptions,
                 mainExecutor,
                 object : ImageCapture.OnImageSavedCallback {
+                    override fun onCaptureStarted() { onCaptureStarted.invoke() }
+
                     override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                         try { os.close() } catch (_: Exception) { }
                         onSaved(outputUri)
@@ -1093,7 +1107,8 @@ class CameraEngine(
                                     outputUri = outputUri,
                                     mirrorFront = mirrorFront,
                                     attempt = 1,
-                                    onSaved = onSaved,
+                                    onCaptureStarted = onCaptureStarted,
+            onSaved = onSaved,
                                     onFailed = onFailed
                                 )
                             }
