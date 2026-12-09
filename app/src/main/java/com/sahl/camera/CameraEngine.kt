@@ -761,21 +761,36 @@ class CameraEngine(
         resetExposureCompensation()
     }
 
-    private fun retryInCompatMode(retryBlock: () -> Unit): Boolean {
+    private fun retryInCompatMode(onFailed: (String) -> Unit, retryBlock: () -> Unit): Boolean {
         val cfg = lastBindConfig ?: return false
         if (compatSafeCapture) return false
         compatSafeCapture = true
         mainExecutor.execute {
-            bindUseCases(
-                provider = cameraProvider,
-                photoMode = cfg.photoMode,
-                videoResolution = cfg.videoResolution,
-                flashMode = cfg.flashMode,
-                aspectRatio = cfg.aspectRatio,
-                videoStabilization = cfg.videoStabilization,
-                videoFps60 = cfg.videoFps60
-            )
-            mainHandler.postDelayed(retryBlock, 250L)
+            try {
+                if (!lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                    onFailed("Capture cancelled")
+                    return@execute
+                }
+                bindUseCases(
+                    provider = cameraProvider,
+                    photoMode = cfg.photoMode,
+                    videoResolution = cfg.videoResolution,
+                    flashMode = cfg.flashMode,
+                    aspectRatio = cfg.aspectRatio,
+                    videoStabilization = cfg.videoStabilization,
+                    videoFps60 = cfg.videoFps60
+                )
+                val retryCapture = imageCapture
+                mainHandler.postDelayed({
+                    if (imageCapture !== retryCapture || !lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                        onFailed("Capture cancelled")
+                    } else {
+                        try { retryBlock() } catch (e: Exception) { onFailed(formatCaptureError(e.message, e.cause)) }
+                    }
+                }, 250L)
+            } catch (e: Exception) {
+                onFailed(formatCaptureError(e.message, e.cause))
+            }
         }
         return true
     }
@@ -837,6 +852,7 @@ class CameraEngine(
                         override fun onCaptureStarted() { mainExecutor.execute { onCaptureStarted.invoke() } }
 
                         override fun onCaptureSuccess(image: ImageProxy) {
+                            try {
                             val (bytes, rot) = HdEnhancer.extractBytesAndClose(image)
                             HdEnhancer.decodeQuickThumbnail(bytes, rot, mirror)?.let { quick ->
                                 mainExecutor.execute { onQuickThumbnail(quick) }
@@ -855,11 +871,15 @@ class CameraEngine(
                             mainExecutor.execute {
                                 if (uri != null) onSaved(uri) else onFailed("Save failed")
                             }
+                            } catch (e: Exception) {
+                                runCatching { image.close() }
+                                mainExecutor.execute { onFailed(formatCaptureError(e.message, e.cause)) }
+                            }
                         }
 
                         override fun onError(exception: ImageCaptureException) {
                             if (attempt == 0 && shouldFallbackToCompatCapture(exception.imageCaptureError, exception.message)) {
-                                val scheduled = retryInCompatMode {
+                                val scheduled = retryInCompatMode(onFailed) {
                                     takePhotoInternal(
                                         folder = folder,
                                         mirrorFront = mirrorFront,
@@ -870,7 +890,7 @@ class CameraEngine(
                                         attempt = 1,
                                         onQuickThumbnail = onQuickThumbnail,
                                         onCaptureStarted = onCaptureStarted,
-            onSaved = onSaved,
+                                        onSaved = onSaved,
                                         onFailed = onFailed
                                     )
                                 }
@@ -904,7 +924,9 @@ class CameraEngine(
                     override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                         val uri = outputFileResults.savedUri
                         if (uri != null) {
+                            try {
                             captureExecutor.execute {
+                                try {
                                 if (stripMetadata) {
                                     ExifHelper.stripExifFromUri(context, uri)
                                 } else {
@@ -912,7 +934,11 @@ class CameraEngine(
                                 }
                                 MediaSaver.notifyGallery(context, uri, isVideo = false)
                                 mainExecutor.execute { onSaved(uri) }
+                                } catch (e: Exception) {
+                                    mainExecutor.execute { onFailed(formatCaptureError(e.message, e.cause)) }
+                                }
                             }
+                            } catch (e: Exception) { onFailed(formatCaptureError(e.message, e.cause)) }
                         } else {
                             onFailed("Empty URI")
                         }
@@ -920,7 +946,7 @@ class CameraEngine(
 
                     override fun onError(exception: ImageCaptureException) {
                         if (attempt == 0 && shouldFallbackToCompatCapture(exception.imageCaptureError, exception.message)) {
-                            val scheduled = retryInCompatMode {
+                            val scheduled = retryInCompatMode(onFailed) {
                                 takePhotoInternal(
                                     folder = folder,
                                     mirrorFront = mirrorFront,
@@ -931,7 +957,7 @@ class CameraEngine(
                                     attempt = 1,
                                     onQuickThumbnail = onQuickThumbnail,
                                     onCaptureStarted = onCaptureStarted,
-            onSaved = onSaved,
+                                    onSaved = onSaved,
                                     onFailed = onFailed
                                 )
                             }
@@ -1102,13 +1128,13 @@ class CameraEngine(
                     override fun onError(exception: ImageCaptureException) {
                         try { os.close() } catch (_: Exception) { }
                         if (attempt == 0 && shouldFallbackToCompatCapture(exception.imageCaptureError, exception.message)) {
-                            val scheduled = retryInCompatMode {
+                            val scheduled = retryInCompatMode(onFailed) {
                                 takePhotoToUriInternal(
                                     outputUri = outputUri,
                                     mirrorFront = mirrorFront,
                                     attempt = 1,
                                     onCaptureStarted = onCaptureStarted,
-            onSaved = onSaved,
+                                    onSaved = onSaved,
                                     onFailed = onFailed
                                 )
                             }
