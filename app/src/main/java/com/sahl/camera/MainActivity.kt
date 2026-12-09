@@ -157,6 +157,8 @@ class MainActivity : ComponentActivity() {
     private var pendingPhotoSaves = 0
     private var openGalleryWhenSaved = false
     private var countDownTimer: CountDownTimer? = null
+    private var photoCaptureInFlight = false
+    private var photoFeedbackPlayed = false
 
     private var isExternalImageIntent = false
     private var isExternalVideoIntent = false
@@ -1111,7 +1113,7 @@ class MainActivity : ComponentActivity() {
         btnShutter = shutterOuter
         btnShutter.setOnClickListener { onShutterPressed() }
         btnShutter.setOnLongClickListener {
-            if (!isVideoMode && !isExternalImageIntent && !isExternalVideoIntent && hasCameraPermission() && !proState.captureRaw) {
+            if (!photoCaptureInFlight && countDownTimer == null && !isVideoMode && !isExternalImageIntent && !isExternalVideoIntent && hasCameraPermission() && !proState.captureRaw) {
                 startBurstCapture()
                 true
             } else {
@@ -1757,6 +1759,7 @@ class MainActivity : ComponentActivity() {
             return
         }
 
+        if (photoCaptureInFlight || countDownTimer != null || burstActive.get()) return
         val delaySec = prefs.timerSeconds
         if (delaySec > 0 && countDownTimer == null) {
             timerCountdownText.visibility = View.VISIBLE
@@ -1777,6 +1780,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun executePhotoCapture() {
+        if (photoCaptureInFlight || isDestroyed || isFinishing) return
+        photoCaptureInFlight = true
+        photoFeedbackPlayed = false
+        btnShutter.isEnabled = false
+        shutterInner.alpha = 0.45f
+        btnShutter.contentDescription = SahlUi.tr(this, "Capturing — hold steady", "جارٍ الالتقاط — ثبّت الهاتف")
         val isFront = cameraEngine.lensFacing == CameraSelector.LENS_FACING_FRONT
         val needsScreenFlash = isFront && (prefs.flashMode == 1 || (prefs.flashMode == 0 && cameraEngine.isLowLight()))
         if (needsScreenFlash) {
@@ -1811,22 +1820,39 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun performPhotoCaptureInternal(onDone: () -> Unit) {
+    private fun photoExposureStarted() {
+        if (!photoCaptureInFlight || photoFeedbackPlayed || isDestroyed || isFinishing) return
+        photoFeedbackPlayed = true
         overlayView.triggerShutterBlink()
         shutterAudio.playShutter(prefs.shutterSound)
+    }
+
+    private fun finishPhotoCapture() {
+        photoCaptureInFlight = false
+        if (isDestroyed || isFinishing) return
+        btnShutter.isEnabled = true
+        shutterInner.alpha = 1f
+        btnShutter.contentDescription = getString(R.string.photo)
+    }
+
+    private fun performPhotoCaptureInternal(onDone: () -> Unit) {
+        if (isDestroyed || isFinishing) { onDone(); finishPhotoCapture(); return }
 
         val outUri = externalOutputUri
         if (isExternalImageIntent && outUri != null) {
             cameraEngine.takePhotoToUri(
                 outputUri = outUri,
                 mirrorFront = prefs.mirrorFront,
+                onCaptureStarted = ::photoExposureStarted,
                 onSaved = {
                     onDone()
+                    finishPhotoCapture()
                     setResult(RESULT_OK)
                     finish()
                 },
                 onFailed = { msg ->
                     onDone()
+                    finishPhotoCapture()
                     Toast.makeText(this, "${getString(R.string.capture_failed)}: $msg", Toast.LENGTH_SHORT).show()
                 }
             )
@@ -1841,6 +1867,7 @@ class MainActivity : ComponentActivity() {
         }
         val onSaved: (Uri) -> Unit = { uri ->
             onDone()
+            finishPhotoCapture()
             if (isExternalImageIntent) {
                 setResult(RESULT_OK, Intent().setData(uri))
                 finish()
@@ -1862,6 +1889,7 @@ class MainActivity : ComponentActivity() {
         }
         val onFailed: (String) -> Unit = { msg ->
             onDone()
+            finishPhotoCapture()
             if (!isExternalImageIntent) {
                 pendingPhotoSaves = (pendingPhotoSaves - 1).coerceAtLeast(0)
                 if (pendingPhotoSaves == 0) openGalleryWhenSaved = false
@@ -1894,6 +1922,7 @@ class MainActivity : ComponentActivity() {
             enhanceHd = shouldEnhanceHd,
             stripMetadata = prefs.stripMetadata,
             cropToSquare = prefs.aspectRatio == PhotoAspectRatio.RATIO_1_1,
+            onCaptureStarted = ::photoExposureStarted,
             onQuickThumbnail = { bmp -> if (!isDestroyed && !isFinishing) btnThumbnail.setImageBitmap(bmp) },
             onSaved = onSaved,
             onFailed = onFailed
