@@ -106,7 +106,7 @@ class MainActivity : ComponentActivity() {
     private val hideFocusHintRunnable = Runnable { if (::focusHintPill.isInitialized) focusHintPill.visibility = View.GONE }
 
     private lateinit var screenFlashOverlay: View
-    private var savedScreenBrightness: Float = -1f
+    private var savedScreenBrightness: Float? = null
     private lateinit var histogramView: HistogramView
     private lateinit var proPanel: LinearLayout
     private lateinit var proControlRow: LinearLayout
@@ -157,6 +157,10 @@ class MainActivity : ComponentActivity() {
     private var pendingPhotoSaves = 0
     private var openGalleryWhenSaved = false
     private var countDownTimer: CountDownTimer? = null
+    private var photoCaptureInFlight = false
+    private var photoFeedbackPlayed = false
+    private var photoCaptureGeneration = 0L
+    private var screenFlashReady: Runnable? = null
 
     private var isExternalImageIntent = false
     private var isExternalVideoIntent = false
@@ -344,7 +348,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         isActivityResumed = false
-        restoreScreenFlash()
+        cancelPhotoCaptureUi()
         stopBurstCapture(showReview = false)
         orientationListener.disable()
         if (!isActivelyRecording()) {
@@ -362,7 +366,7 @@ class MainActivity : ComponentActivity() {
         mainHandler.removeCallbacks(hideFocusHintRunnable)
         currentBurstSession?.requestCleanup()
         currentBurstSession = null
-        countDownTimer?.cancel()
+        cancelPhotoCaptureUi()
         shutterAudio.release()
         cameraEngine.release()
         isRecording = false
@@ -417,6 +421,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun rebindCamera() {
+        cancelPhotoCaptureUi()
         recordBoundSettings()
         cameraEngine.bindUseCases(
             photoMode = prefs.photoMode,
@@ -599,6 +604,7 @@ class MainActivity : ComponentActivity() {
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 if (!isRecording) {
+                    cancelPhotoCaptureUi()
                     cameraEngine.flipCamera(
                         prefs.photoMode,
                         prefs.videoResolution,
@@ -1033,6 +1039,7 @@ class MainActivity : ComponentActivity() {
                 if (video && !hasAudioPermission()) {
                     requestNeededPermissions()
                 }
+                cancelPhotoCaptureUi()
                 isVideoMode = video
                 if (isVideoMode) {
                     restoreScreenFlash()
@@ -1111,7 +1118,7 @@ class MainActivity : ComponentActivity() {
         btnShutter = shutterOuter
         btnShutter.setOnClickListener { onShutterPressed() }
         btnShutter.setOnLongClickListener {
-            if (!isVideoMode && !isExternalImageIntent && !isExternalVideoIntent && hasCameraPermission() && !proState.captureRaw) {
+            if (!photoCaptureInFlight && countDownTimer == null && !isVideoMode && !isExternalImageIntent && !isExternalVideoIntent && hasCameraPermission() && !proState.captureRaw) {
                 startBurstCapture()
                 true
             } else {
@@ -1137,6 +1144,7 @@ class MainActivity : ComponentActivity() {
             contentDesc = SahlUi.tr(this, "Switch camera", "تبديل الكاميرا")
         ) {
             if (!isRecording) {
+                cancelPhotoCaptureUi()
                 cameraEngine.flipCamera(
                     prefs.photoMode,
                     prefs.videoResolution,
@@ -1724,6 +1732,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun onShutterPressed() {
+        if (!isActivityResumed || isFinishing || isDestroyed) return
         if (!hasCameraPermission()) {
             requestNeededPermissions()
             return
@@ -1757,6 +1766,7 @@ class MainActivity : ComponentActivity() {
             return
         }
 
+        if (photoCaptureInFlight || countDownTimer != null || burstActive.get()) return
         val delaySec = prefs.timerSeconds
         if (delaySec > 0 && countDownTimer == null) {
             timerCountdownText.visibility = View.VISIBLE
@@ -1777,56 +1787,114 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun executePhotoCapture() {
-        val isFront = cameraEngine.lensFacing == CameraSelector.LENS_FACING_FRONT
-        val needsScreenFlash = isFront && (prefs.flashMode == 1 || (prefs.flashMode == 0 && cameraEngine.isLowLight()))
-        if (needsScreenFlash) {
-            triggerScreenFlash {
-                performPhotoCaptureInternal { restoreScreenFlash() }
+        if (photoCaptureInFlight || !isActivityResumed || isDestroyed || isFinishing || isVideoMode) return
+        val generation = ++photoCaptureGeneration
+        photoCaptureInFlight = true
+        photoFeedbackPlayed = false
+        btnShutter.isEnabled = false
+        shutterInner.alpha = 0.45f
+        btnShutter.contentDescription = SahlUi.tr(this, "Capturing — hold steady", "جارٍ الالتقاط — ثبّت الهاتف")
+        try {
+            val isFront = cameraEngine.lensFacing == CameraSelector.LENS_FACING_FRONT
+            val needsScreenFlash = isFront && (prefs.flashMode == 1 || (prefs.flashMode == 0 && cameraEngine.isLowLight()))
+            if (needsScreenFlash) {
+                triggerScreenFlash { dispatchPhotoCapture(generation) }
+            } else {
+                dispatchPhotoCapture(generation)
             }
-        } else {
-            performPhotoCaptureInternal {}
+        } catch (e: Exception) {
+            failPhotoDispatch(generation, e)
         }
+    }
+
+    private fun isCurrentPhoto(generation: Long): Boolean =
+        generation == photoCaptureGeneration && photoCaptureInFlight &&
+            isActivityResumed && !isDestroyed && !isFinishing
+
+    private fun dispatchPhotoCapture(generation: Long) {
+        if (!isCurrentPhoto(generation)) return
+        try {
+            performPhotoCaptureInternal(generation)
+        } catch (e: Exception) {
+            failPhotoDispatch(generation, e)
+        }
+    }
+
+    private fun failPhotoDispatch(generation: Long, error: Exception) {
+        if (!isCurrentPhoto(generation)) return
+        finishPhotoCapture(generation)
+        Toast.makeText(this, "${getString(R.string.capture_failed)}: ${error.message.orEmpty()}", Toast.LENGTH_SHORT).show()
     }
 
     private fun triggerScreenFlash(onReady: () -> Unit) {
         val lp = window.attributes
-        if (savedScreenBrightness < 0f) {
-            savedScreenBrightness = lp.screenBrightness
-        }
+        if (savedScreenBrightness == null) savedScreenBrightness = lp.screenBrightness
         lp.screenBrightness = 1.0f
         window.attributes = lp
         screenFlashOverlay.visibility = View.VISIBLE
-        mainHandler.postDelayed(onReady, 220L)
+        val ready = Runnable {
+            screenFlashReady = null
+            onReady()
+        }
+        screenFlashReady = ready
+        mainHandler.postDelayed(ready, 220L)
     }
 
     private fun restoreScreenFlash() {
-        if (::screenFlashOverlay.isInitialized) {
-            screenFlashOverlay.visibility = View.GONE
-        }
-        if (savedScreenBrightness >= -1f && window.attributes.screenBrightness == 1.0f) {
+        screenFlashReady?.let { mainHandler.removeCallbacks(it) }
+        screenFlashReady = null
+        if (::screenFlashOverlay.isInitialized) screenFlashOverlay.visibility = View.GONE
+        savedScreenBrightness?.let { brightness ->
+            savedScreenBrightness = null
             val lp = window.attributes
-            lp.screenBrightness = savedScreenBrightness
+            lp.screenBrightness = brightness
             window.attributes = lp
-            savedScreenBrightness = -1f
         }
     }
 
-    private fun performPhotoCaptureInternal(onDone: () -> Unit) {
+    private fun photoExposureStarted(generation: Long) {
+        if (!isCurrentPhoto(generation) || photoFeedbackPlayed) return
+        photoFeedbackPlayed = true
         overlayView.triggerShutterBlink()
         shutterAudio.playShutter(prefs.shutterSound)
+        btnShutter.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+    }
+
+    private fun finishPhotoCapture(generation: Long) {
+        if (generation != photoCaptureGeneration) return
+        photoCaptureInFlight = false
+        restoreScreenFlash()
+        if (isDestroyed || isFinishing || !::btnShutter.isInitialized) return
+        btnShutter.isEnabled = true
+        shutterInner.alpha = 1f
+        btnShutter.contentDescription = getString(if (isVideoMode) R.string.video else R.string.photo)
+    }
+
+    private fun cancelPhotoCaptureUi() {
+        countDownTimer?.cancel()
+        countDownTimer = null
+        if (::timerCountdownText.isInitialized) timerCountdownText.visibility = View.GONE
+        finishPhotoCapture(++photoCaptureGeneration)
+    }
+
+    private fun performPhotoCaptureInternal(generation: Long) {
+        if (!isCurrentPhoto(generation)) return
 
         val outUri = externalOutputUri
         if (isExternalImageIntent && outUri != null) {
             cameraEngine.takePhotoToUri(
                 outputUri = outUri,
                 mirrorFront = prefs.mirrorFront,
+                onCaptureStarted = { photoExposureStarted(generation) },
                 onSaved = {
-                    onDone()
+                    if (!isCurrentPhoto(generation)) return@takePhotoToUri
+                    finishPhotoCapture(generation)
                     setResult(RESULT_OK)
                     finish()
                 },
                 onFailed = { msg ->
-                    onDone()
+                    if (!isCurrentPhoto(generation)) return@takePhotoToUri
+                    finishPhotoCapture(generation)
                     Toast.makeText(this, "${getString(R.string.capture_failed)}: $msg", Toast.LENGTH_SHORT).show()
                 }
             )
@@ -1839,13 +1907,15 @@ class MainActivity : ComponentActivity() {
             pendingPhotoSaves++
             openGalleryWhenSaved = false
         }
-        val onSaved: (Uri) -> Unit = { uri ->
-            onDone()
+        val onSaved: (Uri) -> Unit = saved@{ uri ->
+            finishPhotoCapture(generation)
             if (isExternalImageIntent) {
+                if (generation != photoCaptureGeneration || !isActivityResumed || isFinishing || isDestroyed) return@saved
                 setResult(RESULT_OK, Intent().setData(uri))
                 finish()
             } else {
                 pendingPhotoSaves = (pendingPhotoSaves - 1).coerceAtLeast(0)
+                if (isDestroyed || isFinishing) return@saved
                 recordSessionItem(uri, isVideo = false)
                 lastMediaUri = uri
                 lastMediaIsVideo = false
@@ -1861,7 +1931,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         val onFailed: (String) -> Unit = { msg ->
-            onDone()
+            finishPhotoCapture(generation)
             if (!isExternalImageIntent) {
                 pendingPhotoSaves = (pendingPhotoSaves - 1).coerceAtLeast(0)
                 if (pendingPhotoSaves == 0) openGalleryWhenSaved = false
@@ -1871,6 +1941,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        try {
         if (proState.enabled && proState.captureRaw && proCaps.supportsRaw) {
             cameraEngine.takeRawPhoto(
                 photoMode = prefs.photoMode,
@@ -1894,10 +1965,14 @@ class MainActivity : ComponentActivity() {
             enhanceHd = shouldEnhanceHd,
             stripMetadata = prefs.stripMetadata,
             cropToSquare = prefs.aspectRatio == PhotoAspectRatio.RATIO_1_1,
-            onQuickThumbnail = { bmp -> if (!isDestroyed && !isFinishing) btnThumbnail.setImageBitmap(bmp) },
+            onCaptureStarted = { photoExposureStarted(generation) },
+            onQuickThumbnail = { bmp -> if (isCurrentPhoto(generation)) btnThumbnail.setImageBitmap(bmp) },
             onSaved = onSaved,
             onFailed = onFailed
         )
+        } catch (e: Exception) {
+            onFailed(e.message.orEmpty())
+        }
     }
 
     @SuppressLint("MissingPermission")

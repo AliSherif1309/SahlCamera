@@ -60,7 +60,7 @@ class Prefs(context: Context) {
     private val sp: SharedPreferences = context.getSharedPreferences("sahl_camera_prefs", Context.MODE_PRIVATE)
 
     var photoMode: PhotoQualityMode
-        get() = PhotoQualityMode.fromId(sp.getInt("photo_mode", PhotoQualityMode.QUALITY.id))
+        get() = PhotoQualityMode.fromId(sp.getInt("photo_mode", PhotoQualityMode.FAST.id))
         set(v) = sp.edit().putInt("photo_mode", v.id).apply()
 
     var videoResolution: VideoResolution
@@ -88,7 +88,7 @@ class Prefs(context: Context) {
         set(v) = sp.edit().putInt("save_folder", v.id).apply()
 
     var flashMode: Int
-        get() = sp.getInt("flash_mode", 0) // 0 = Auto, 1 = On, 2 = Off
+        get() = sp.getInt("flash_mode", 2) // 0 = Auto, 1 = On, 2 = Off
         set(v) = sp.edit().putInt("flash_mode", v).apply()
 
     var timerSeconds: Int
