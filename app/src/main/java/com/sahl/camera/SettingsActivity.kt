@@ -413,9 +413,11 @@ class SettingsActivity : ComponentActivity() {
         updateHeader.addView(updateInfo)
         updateHeader.addView(checkBtn)
         cardSuite.addView(updateHeader)
-        cardSuite.addView(SahlUi.divider(this))
-        cardSuite.addView(SahlUnionApps.strip(this, textSecondary))
         content.addView(cardSuite)
+        content.addView(SahlUi.sectionTitle(this, getString(R.string.union_title)))
+        content.addView(SahlUi.card(this).apply {
+            addView(SahlUnionApps.strip(this@SettingsActivity, textSecondary))
+        })
 
         root.addView(ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
