@@ -1825,6 +1825,7 @@ class MainActivity : ComponentActivity() {
         photoFeedbackPlayed = true
         overlayView.triggerShutterBlink()
         shutterAudio.playShutter(prefs.shutterSound)
+        btnShutter.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
     }
 
     private fun finishPhotoCapture() {
