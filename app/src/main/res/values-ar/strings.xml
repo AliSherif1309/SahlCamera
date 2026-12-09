@@ -71,4 +71,20 @@
     <string name="pro_auto">تلقائي</string>
     <string name="pro_hist">رسم بياني</string>
     <string name="pro_raw">RAW</string>
+    <string name="union_phone">الهاتف</string>
+    <string name="union_contacts">الجهات</string>
+    <string name="union_messages">الرسائل</string>
+    <string name="union_camera">الكاميرا</string>
+    <string name="union_gallery">المعرض</string>
+    <string name="union_adhan">الأذان</string>
+    <string name="union_tasks">المهام</string>
+    <string name="union_voice">الصوت</string>
+    <string name="union_tools">الأدوات</string>
+    <string name="union_pdf">PDF</string>
+    <string name="union_files">الملفات</string>
+    <string name="union_home">الرئيسية</string>
+    <string name="union_sync">المزامنة</string>
+    <string name="union_qibla">القبلة</string>
+    <string name="union_title">اتحاد سهل</string>
+    <string name="union_empty">لا توجد تطبيقات سهل أخرى مثبتة</string>
 </resources>

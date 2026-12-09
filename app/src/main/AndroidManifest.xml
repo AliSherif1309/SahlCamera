@@ -15,6 +15,10 @@
     <uses-permission android:name="com.sahl.permission.UNION" />
 
     <queries>
+        <intent><action android:name="com.sahl.action.UNION_APP" /></intent>
+        <package android:name="com.sahl.tasks" />
+        <package android:name="com.sahl.voice" />
+        <package android:name="com.sahl.qibla" />
         <package android:name="com.sahl.phone" />
         <package android:name="com.sahl.contacts" />
         <package android:name="com.sahl.messages" />
@@ -47,6 +51,12 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data android:name="com.sahl.union.short_label" android:resource="@string/union_camera" />
+            <meta-data android:name="com.sahl.union.order" android:value="35" />
+            <intent-filter>
+                <action android:name="com.sahl.action.UNION_APP" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.media.action.IMAGE_CAPTURE" />
