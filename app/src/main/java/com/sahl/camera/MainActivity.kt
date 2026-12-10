@@ -1792,7 +1792,7 @@ class MainActivity : ComponentActivity() {
         photoCaptureInFlight = true
         photoFeedbackPlayed = false
         btnShutter.isEnabled = false
-        shutterInner.alpha = 0.45f
+        shutterInner.alpha = 0.72f
         btnShutter.contentDescription = SahlUi.tr(this, "Capturing — hold steady", "جارٍ الالتقاط — ثبّت الهاتف")
         try {
             val isFront = cameraEngine.lensFacing == CameraSelector.LENS_FACING_FRONT
@@ -1966,7 +1966,12 @@ class MainActivity : ComponentActivity() {
             stripMetadata = prefs.stripMetadata,
             cropToSquare = prefs.aspectRatio == PhotoAspectRatio.RATIO_1_1,
             onCaptureStarted = { photoExposureStarted(generation) },
-            onQuickThumbnail = { bmp -> if (isCurrentPhoto(generation)) btnThumbnail.setImageBitmap(bmp) },
+            onCaptureComplete = { if (!isExternalImageIntent) finishPhotoCapture(generation) },
+            onQuickThumbnail = { bmp ->
+                if (generation == photoCaptureGeneration && !isDestroyed && !isFinishing) {
+                    btnThumbnail.setImageBitmap(bmp)
+                }
+            },
             onSaved = onSaved,
             onFailed = onFailed
         )

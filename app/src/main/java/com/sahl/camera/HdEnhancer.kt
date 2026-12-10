@@ -259,27 +259,27 @@ object HdEnhancer {
         }
         val decoded = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts) ?: return null
 
-        val oriented = if (rotationDegrees != 0 || mirrorHorizontal) {
-            val m = Matrix()
-            if (rotationDegrees != 0) m.postRotate(rotationDegrees.toFloat())
-            if (mirrorHorizontal) m.postScale(-1f, 1f)
-            val filter = (rotationDegrees % 90 != 0)
-            Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, filter).also {
+        val cropped = if (cropToSquare && decoded.width != decoded.height) {
+            val side = minOf(decoded.width, decoded.height)
+            val left = (decoded.width - side) / 2
+            val top = (decoded.height - side) / 2
+            Bitmap.createBitmap(decoded, left, top, side, side).also {
                 if (it !== decoded) decoded.recycle()
             }
         } else {
             decoded
         }
 
-        val squared = if (cropToSquare && oriented.width != oriented.height) {
-            val side = minOf(oriented.width, oriented.height)
-            val left = (oriented.width - side) / 2
-            val top = (oriented.height - side) / 2
-            Bitmap.createBitmap(oriented, left, top, side, side).also {
-                if (it !== oriented) oriented.recycle()
+        val squared = if (rotationDegrees != 0 || mirrorHorizontal) {
+            val m = Matrix()
+            if (rotationDegrees != 0) m.postRotate(rotationDegrees.toFloat())
+            if (mirrorHorizontal) m.postScale(-1f, 1f)
+            val filter = (rotationDegrees % 90 != 0)
+            Bitmap.createBitmap(cropped, 0, 0, cropped.width, cropped.height, m, filter).also {
+                if (it !== cropped) cropped.recycle()
             }
         } else {
-            oriented
+            cropped
         }
 
         val outBmp = if (applyEnhancement) {
