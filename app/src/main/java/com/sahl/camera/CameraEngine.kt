@@ -61,6 +61,7 @@ class CameraEngine(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private val captureExecutor = Executors.newSingleThreadExecutor()
+    private val saveExecutor = Executors.newSingleThreadExecutor()
 
     private data class BindConfig(
         val photoMode: PhotoQualityMode,
@@ -408,7 +409,7 @@ class CameraEngine(
             val captureMode = if (compatSafeCapture) {
                 ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
             } else {
-                selectCaptureMode(activeProvider, selector, photoMode, usingExtension)
+                selectCaptureMode(activeProvider, selector, usingExtension)
             }
             val photoAspectStrategy = if (aspectRatio == PhotoAspectRatio.RATIO_16_9 || aspectRatio == PhotoAspectRatio.FULL) {
                 AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
@@ -428,33 +429,13 @@ class CameraEngine(
                 .setResolutionSelector(photoResolutionSelector)
                 .setFlashMode(effectiveFlash)
                 .setTargetRotation(currentRotation)
-                .setJpegQuality(if (photoMode == PhotoQualityMode.FAST || compatSafeCapture) 95 else 100)
+                .setJpegQuality(resolveJpegQuality(photoMode, compatSafeCapture))
 
             if (photoMode == PhotoQualityMode.QUALITY && !usingExtension && !compatSafeCapture) {
                 Camera2Interop.Extender(icBuilder).apply {
                     val antibandingModes = chars?.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
                     if (antibandingModes?.contains(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO) == true) {
                         setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
-                    }
-                    val edgeModes = chars?.getCameraCharacteristic(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
-                    if (edgeModes?.contains(CaptureRequest.EDGE_MODE_HIGH_QUALITY) == true) {
-                        setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
-                    }
-                    val nrModes = chars?.getCameraCharacteristic(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
-                    if (nrModes?.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) == true) {
-                        setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
-                    }
-                    val tonemapModes = chars?.getCameraCharacteristic(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
-                    if (tonemapModes?.contains(CaptureRequest.TONEMAP_MODE_HIGH_QUALITY) == true) {
-                        setCaptureRequestOption(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
-                    }
-                    val shadingModes = chars?.getCameraCharacteristic(CameraCharacteristics.SHADING_AVAILABLE_MODES)
-                    if (shadingModes?.contains(CaptureRequest.SHADING_MODE_HIGH_QUALITY) == true) {
-                        setCaptureRequestOption(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
-                    }
-                    val hotPixelModes = chars?.getCameraCharacteristic(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES)
-                    if (hotPixelModes?.contains(CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY) == true) {
-                        setCaptureRequestOption(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
                     }
                     if (supportsFaceDetect) {
                         setCaptureRequestOption(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE)
@@ -604,21 +585,20 @@ class CameraEngine(
     private fun selectCaptureMode(
         provider: ProcessCameraProvider,
         selector: CameraSelector,
-        photoMode: PhotoQualityMode,
         usingExtension: Boolean
     ): Int {
-        if (photoMode == PhotoQualityMode.QUALITY) return ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
-        if (usingExtension || currentProState.enabled) return ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-        return try {
+        val isZslSupported = try {
             val info = provider.availableCameraInfos.firstOrNull { selector.filter(listOf(it)).isNotEmpty() }
-            if (info != null && info.isZslSupported) {
-                ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG
-            } else {
-                ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-            }
+            info?.isZslSupported == true
         } catch (_: Exception) {
-            ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+            false
         }
+        return resolveCaptureMode(
+            usingExtension = usingExtension,
+            proEnabled = currentProState.enabled,
+            isZslSupported = isZslSupported,
+            compatSafeCapture = compatSafeCapture
+        )
     }
 
     fun flipCamera(
@@ -804,6 +784,7 @@ class CameraEngine(
         cropToSquare: Boolean = false,
         onQuickThumbnail: (android.graphics.Bitmap) -> Unit = {},
         onCaptureStarted: () -> Unit = {},
+        onCaptureComplete: () -> Unit = {},
         onSaved: (Uri) -> Unit,
         onFailed: (String) -> Unit
     ) {
@@ -817,6 +798,7 @@ class CameraEngine(
             attempt = 0,
             onQuickThumbnail = onQuickThumbnail,
             onCaptureStarted = onCaptureStarted,
+            onCaptureComplete = onCaptureComplete,
             onSaved = onSaved,
             onFailed = onFailed
         )
@@ -832,6 +814,7 @@ class CameraEngine(
         attempt: Int,
         onQuickThumbnail: (android.graphics.Bitmap) -> Unit,
         onCaptureStarted: () -> Unit = {},
+        onCaptureComplete: () -> Unit = {},
         onSaved: (Uri) -> Unit,
         onFailed: (String) -> Unit
     ) {
@@ -852,27 +835,39 @@ class CameraEngine(
                         override fun onCaptureStarted() { mainExecutor.execute { onCaptureStarted.invoke() } }
 
                         override fun onCaptureSuccess(image: ImageProxy) {
-                            try {
-                            val (bytes, rot) = HdEnhancer.extractBytesAndClose(image)
-                            HdEnhancer.decodeQuickThumbnail(bytes, rot, mirror)?.let { quick ->
-                                mainExecutor.execute { onQuickThumbnail(quick) }
-                            }
-                            val uri = HdEnhancer.enhanceAndSave(
-                                context = context,
-                                jpegBytes = bytes,
-                                rotationDegrees = rot,
-                                mirrorHorizontal = mirror,
-                                folder = folder,
-                                location = effectiveLocation,
-                                stripMetadata = stripMetadata,
-                                cropToSquare = cropToSquare,
-                                applyEnhancement = effectiveEnhanceHd
-                            )
-                            mainExecutor.execute {
-                                if (uri != null) onSaved(uri) else onFailed("Save failed")
-                            }
+                            val (bytes, rot) = try {
+                                HdEnhancer.extractBytesAndClose(image)
                             } catch (e: Exception) {
                                 runCatching { image.close() }
+                                mainExecutor.execute { onFailed(formatCaptureError(e.message, e.cause)) }
+                                return
+                            }
+                            mainExecutor.execute { onCaptureComplete.invoke() }
+                            try {
+                                saveExecutor.execute {
+                                    try {
+                                        HdEnhancer.decodeQuickThumbnail(bytes, rot, mirror)?.let { quick ->
+                                            mainExecutor.execute { onQuickThumbnail(quick) }
+                                        }
+                                        val uri = HdEnhancer.enhanceAndSave(
+                                            context = context,
+                                            jpegBytes = bytes,
+                                            rotationDegrees = rot,
+                                            mirrorHorizontal = mirror,
+                                            folder = folder,
+                                            location = effectiveLocation,
+                                            stripMetadata = stripMetadata,
+                                            cropToSquare = cropToSquare,
+                                            applyEnhancement = effectiveEnhanceHd
+                                        )
+                                        mainExecutor.execute {
+                                            if (uri != null) onSaved(uri) else onFailed("Save failed")
+                                        }
+                                    } catch (e: Exception) {
+                                        mainExecutor.execute { onFailed(formatCaptureError(e.message, e.cause)) }
+                                    }
+                                }
+                            } catch (e: Exception) {
                                 mainExecutor.execute { onFailed(formatCaptureError(e.message, e.cause)) }
                             }
                         }
@@ -890,6 +885,7 @@ class CameraEngine(
                                         attempt = 1,
                                         onQuickThumbnail = onQuickThumbnail,
                                         onCaptureStarted = onCaptureStarted,
+                                        onCaptureComplete = onCaptureComplete,
                                         onSaved = onSaved,
                                         onFailed = onFailed
                                     )
@@ -922,22 +918,23 @@ class CameraEngine(
                     override fun onCaptureStarted() { onCaptureStarted.invoke() }
 
                     override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                        onCaptureComplete.invoke()
                         val uri = outputFileResults.savedUri
                         if (uri != null) {
                             try {
-                            captureExecutor.execute {
-                                try {
-                                if (stripMetadata) {
-                                    ExifHelper.stripExifFromUri(context, uri)
-                                } else {
-                                    ExifHelper.stampCaptureTimeOnUri(context, uri, captureTimeMs)
+                                saveExecutor.execute {
+                                    try {
+                                        if (stripMetadata) {
+                                            ExifHelper.stripExifFromUri(context, uri)
+                                        } else {
+                                            ExifHelper.stampCaptureTimeOnUri(context, uri, captureTimeMs)
+                                        }
+                                        MediaSaver.notifyGallery(context, uri, isVideo = false)
+                                        mainExecutor.execute { onSaved(uri) }
+                                    } catch (e: Exception) {
+                                        mainExecutor.execute { onFailed(formatCaptureError(e.message, e.cause)) }
+                                    }
                                 }
-                                MediaSaver.notifyGallery(context, uri, isVideo = false)
-                                mainExecutor.execute { onSaved(uri) }
-                                } catch (e: Exception) {
-                                    mainExecutor.execute { onFailed(formatCaptureError(e.message, e.cause)) }
-                                }
-                            }
                             } catch (e: Exception) { onFailed(formatCaptureError(e.message, e.cause)) }
                         } else {
                             onFailed("Empty URI")
@@ -957,6 +954,7 @@ class CameraEngine(
                                     attempt = 1,
                                     onQuickThumbnail = onQuickThumbnail,
                                     onCaptureStarted = onCaptureStarted,
+                                    onCaptureComplete = onCaptureComplete,
                                     onSaved = onSaved,
                                     onFailed = onFailed
                                 )
@@ -1256,9 +1254,36 @@ class CameraEngine(
         cameraProvider?.unbindAll()
         analysisExecutor.shutdownNow()
         captureExecutor.shutdownNow()
+        saveExecutor.shutdown()
     }
 
     companion object {
+        const val FAST_JPEG_QUALITY = 95
+
+        @androidx.annotation.OptIn(androidx.camera.core.ExperimentalZeroShutterLag::class)
+        fun resolveCaptureMode(
+            usingExtension: Boolean,
+            proEnabled: Boolean,
+            isZslSupported: Boolean,
+            compatSafeCapture: Boolean
+        ): Int {
+            if (compatSafeCapture || usingExtension || proEnabled) {
+                return ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+            }
+            return if (isZslSupported) {
+                ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG
+            } else {
+                ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+            }
+        }
+
+        fun resolveJpegQuality(photoMode: PhotoQualityMode, compatSafeCapture: Boolean): Int =
+            when {
+                compatSafeCapture -> FAST_JPEG_QUALITY
+                photoMode == PhotoQualityMode.FAST || photoMode == PhotoQualityMode.QUALITY -> FAST_JPEG_QUALITY
+                else -> 98
+            }
+
         fun mapFlashMode(flashMode: Int): Int = when (flashMode) {
             1 -> ImageCapture.FLASH_MODE_ON
             2 -> ImageCapture.FLASH_MODE_OFF

@@ -409,4 +409,48 @@ class CameraLogicTest {
         assertEquals(0, videoMode.topMarginPx)
         assertTrue(videoMode.overlapsTopBar && videoMode.overlapsBottomDock)
     }
+
+    @androidx.annotation.OptIn(androidx.camera.core.ExperimentalZeroShutterLag::class)
+    @Test
+    fun captureModePrefersLowLatencyInBothFastAndQualityModes() {
+        assertEquals(
+            ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG,
+            CameraEngine.resolveCaptureMode(
+                usingExtension = false,
+                proEnabled = false,
+                isZslSupported = true,
+                compatSafeCapture = false
+            )
+        )
+        assertEquals(
+            ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY,
+            CameraEngine.resolveCaptureMode(
+                usingExtension = false,
+                proEnabled = false,
+                isZslSupported = false,
+                compatSafeCapture = false
+            )
+        )
+        assertEquals(
+            ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY,
+            CameraEngine.resolveCaptureMode(
+                usingExtension = true,
+                proEnabled = false,
+                isZslSupported = true,
+                compatSafeCapture = false
+            )
+        )
+        assertEquals(
+            ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY,
+            CameraEngine.resolveCaptureMode(
+                usingExtension = false,
+                proEnabled = true,
+                isZslSupported = true,
+                compatSafeCapture = false
+            )
+        )
+        assertEquals(95, CameraEngine.resolveJpegQuality(PhotoQualityMode.FAST, compatSafeCapture = false))
+        assertEquals(95, CameraEngine.resolveJpegQuality(PhotoQualityMode.QUALITY, compatSafeCapture = false))
+        assertEquals(98, CameraEngine.resolveJpegQuality(PhotoQualityMode.HDR, compatSafeCapture = false))
+    }
 }
