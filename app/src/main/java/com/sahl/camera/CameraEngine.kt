@@ -61,7 +61,12 @@ class CameraEngine(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val analysisExecutor = Executors.newSingleThreadExecutor()
     private val captureExecutor = Executors.newSingleThreadExecutor()
-    private val saveExecutor = Executors.newSingleThreadExecutor()
+    private val saveExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "sahl-cam-save").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
 
     private data class BindConfig(
         val photoMode: PhotoQualityMode,
@@ -119,6 +124,7 @@ class CameraEngine(
     private val focusRequestSeq = AtomicLong(0L)
     private val captureGuard = CaptureGuard(HandlerWatchdogScheduler(mainHandler), CAPTURE_WATCHDOG_TIMEOUT_MS)
     private val quickThumbSeq = AtomicLong(0L)
+    private val pendingSaves = java.util.concurrent.atomic.AtomicInteger(0)
     private var observedZoomState: LiveData<ZoomState>? = null
     private val zoomObserver = Observer<ZoomState> { zoom ->
         onZoomRangeChanged?.invoke(zoom.minZoomRatio, zoom.maxZoomRatio, zoom.zoomRatio)
@@ -461,19 +467,6 @@ class CameraEngine(
                     if (supportsOis) {
                         setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
                     }
-                }
-            } else if (!usingExtension && !compatSafeCapture && !currentProState.enabled &&
-                shouldAvoidPrecaptureLock(photoMode, flashMode, isAeAfLocked)
-            ) {
-                Camera2Interop.Extender(icBuilder).apply {
-                    setCaptureRequestOption(
-                        CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
-                        CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE
-                    )
-                    setCaptureRequestOption(
-                        CaptureRequest.CONTROL_AF_TRIGGER,
-                        CaptureRequest.CONTROL_AF_TRIGGER_IDLE
-                    )
                 }
             }
 
@@ -891,6 +884,7 @@ class CameraEngine(
             return false
         }
         val token = if (attempt == 0) {
+            if (pendingSaves.get() >= MAX_PENDING_SAVES) return false
             captureGuard.tryAcquire(CAPTURE_WATCHDOG_TIMEOUT_MS) {
                 handleWatchdogTimeout(onFailed)
             } ?: return false
@@ -927,9 +921,13 @@ class CameraEngine(
                             if (!released) return
                             val thumbSeq = quickThumbSeq.incrementAndGet()
                             mainExecutor.execute { onCaptureComplete.invoke() }
+                            pendingSaves.incrementAndGet()
                             try {
                                 saveExecutor.execute {
                                     try {
+                                        try {
+                                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE)
+                                        } catch (_: Throwable) { }
                                         if (quickThumbSeq.get() == thumbSeq) {
                                             HdEnhancer.decodeQuickThumbnail(bytes, rot, mirror)?.let { quick ->
                                                 if (quickThumbSeq.get() == thumbSeq) {
@@ -961,9 +959,12 @@ class CameraEngine(
                                         }
                                     } catch (e: Exception) {
                                         mainExecutor.execute { onFailed(formatCaptureError(e.message, e.cause)) }
+                                    } finally {
+                                        pendingSaves.decrementAndGet()
                                     }
                                 }
                             } catch (e: Exception) {
+                                pendingSaves.decrementAndGet()
                                 mainExecutor.execute { onFailed(formatCaptureError(e.message, e.cause)) }
                             }
                         }
@@ -1040,9 +1041,13 @@ class CameraEngine(
                         mainExecutor.execute { onCaptureComplete.invoke() }
                         val uri = outputFileResults.savedUri
                         if (uri != null) {
+                            pendingSaves.incrementAndGet()
                             try {
                                 saveExecutor.execute {
                                     try {
+                                        try {
+                                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE)
+                                        } catch (_: Throwable) { }
                                         if (stripMetadata) {
                                             ExifHelper.stripExifFromUri(context, uri)
                                         } else {
@@ -1052,9 +1057,12 @@ class CameraEngine(
                                         mainExecutor.execute { onSaved(uri) }
                                     } catch (e: Exception) {
                                         mainExecutor.execute { onFailed(formatCaptureError(e.message, e.cause)) }
+                                    } finally {
+                                        pendingSaves.decrementAndGet()
                                     }
                                 }
                             } catch (e: Exception) {
+                                pendingSaves.decrementAndGet()
                                 mainExecutor.execute { onFailed(formatCaptureError(e.message, e.cause)) }
                             }
                         } else {
@@ -1460,6 +1468,7 @@ class CameraEngine(
 
     companion object {
         const val FAST_JPEG_QUALITY = 95
+        const val MAX_PENDING_SAVES = 3
         const val CAPTURE_WATCHDOG_TIMEOUT_MS = CaptureGuard.DEFAULT_WATCHDOG_TIMEOUT_MS
 
         fun shouldAvoidPrecaptureLock(
@@ -1475,14 +1484,7 @@ class CameraEngine(
             isZslSupported: Boolean,
             compatSafeCapture: Boolean
         ): Int {
-            if (compatSafeCapture || usingExtension || proEnabled) {
-                return ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-            }
-            return if (isZslSupported) {
-                ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG
-            } else {
-                ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-            }
+            return ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
         }
 
         fun resolveJpegQuality(photoMode: PhotoQualityMode, compatSafeCapture: Boolean): Int =

@@ -414,7 +414,7 @@ class CameraLogicTest {
     @Test
     fun captureModePrefersLowLatencyInBothFastAndQualityModes() {
         assertEquals(
-            ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG,
+            ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY,
             CameraEngine.resolveCaptureMode(
                 usingExtension = false,
                 proEnabled = false,
