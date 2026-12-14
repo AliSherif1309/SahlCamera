@@ -17,6 +17,9 @@ class QrDecoder(
     @Volatile
     var computeHistogram: Boolean = false
 
+    @Volatile
+    var paused: Boolean = false
+
     private val reader = MultiFormatReader().apply {
         setHints(
             mapOf(
@@ -36,25 +39,35 @@ class QrDecoder(
 
     override fun analyze(image: ImageProxy) {
         val now = System.currentTimeMillis()
-        if (now - lastScanMs < 300L) {
+        if (paused || now - lastScanMs < 300L) {
             image.close()
             return
         }
         lastScanMs = now
 
+        val rowStride: Int
+        val w: Int
+        val h: Int
+        val remaining: Int
         try {
             val plane = image.planes[0]
             val buf = plane.buffer
-            val rowStride = plane.rowStride
-            val w = image.width
-            val h = image.height
+            rowStride = plane.rowStride
+            w = image.width
+            h = image.height
             val needed = rowStride * h
             if (yBuffer.size < needed) {
                 yBuffer = ByteArray(needed)
             }
-            val remaining = buf.remaining().coerceAtMost(needed)
+            remaining = buf.remaining().coerceAtMost(needed)
             buf.get(yBuffer, 0, remaining)
+        } catch (_: Exception) {
+            return
+        } finally {
+            image.close()
+        }
 
+        try {
             if (onFrameMetrics != null && remaining > 0) {
                 val wantHist = computeHistogram
                 val hist = if (wantHist) IntArray(64) else null
@@ -92,7 +105,6 @@ class QrDecoder(
             // NotFoundException on frames without QR codes is expected
         } finally {
             reader.reset()
-            image.close()
         }
     }
 

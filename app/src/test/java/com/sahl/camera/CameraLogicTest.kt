@@ -453,4 +453,144 @@ class CameraLogicTest {
         assertEquals(95, CameraEngine.resolveJpegQuality(PhotoQualityMode.QUALITY, compatSafeCapture = false))
         assertEquals(98, CameraEngine.resolveJpegQuality(PhotoQualityMode.HDR, compatSafeCapture = false))
     }
+
+    @Test
+    fun captureGuardSerializesConcurrentCapturesAndReleasesCleanly() {
+        val scheduled = mutableListOf<Pair<Long, () -> Unit>>()
+        val cancelled = mutableListOf<Int>()
+        val scheduler = object : WatchdogScheduler {
+            override fun schedule(delayMs: Long, task: () -> Unit): WatchdogScheduler.Handle {
+                val idx = scheduled.size
+                scheduled.add(delayMs to task)
+                return object : WatchdogScheduler.Handle {
+                    override fun cancel() {
+                        cancelled.add(idx)
+                    }
+                }
+            }
+        }
+        val guard = CaptureGuard(scheduler, defaultTimeoutMs = 6_000L)
+        assertTrue(!guard.isInFlight())
+
+        var timeoutCount = 0
+        val t1 = guard.tryAcquire { timeoutCount++ }
+        assertTrue(t1 != null)
+        assertTrue(guard.isInFlight())
+
+        // Overlapping capture is rejected while t1 is active
+        assertEquals(null, guard.tryAcquire { timeoutCount++ })
+
+        // Releasing with wrong token is a no-op
+        assertTrue(!guard.release(t1!! + 99L))
+        assertTrue(guard.isInFlight())
+
+        // Releasing with active token cancels watchdog and allows next capture
+        assertTrue(guard.release(t1))
+        assertTrue(!guard.isInFlight())
+        assertEquals(listOf(0), cancelled)
+        assertEquals(0, timeoutCount)
+
+        val t2 = guard.tryAcquire { timeoutCount++ }
+        assertTrue(t2 != null && t2 != t1)
+        assertTrue(guard.release(t2!!))
+    }
+
+    @Test
+    fun captureGuardWatchdogTimeoutReleasesGuardAndIgnoresLateCallback() {
+        val scheduled = mutableListOf<() -> Unit>()
+        val scheduler = object : WatchdogScheduler {
+            override fun schedule(delayMs: Long, task: () -> Unit): WatchdogScheduler.Handle {
+                scheduled.add(task)
+                return object : WatchdogScheduler.Handle {
+                    override fun cancel() {}
+                }
+            }
+        }
+        val guard = CaptureGuard(scheduler, defaultTimeoutMs = 6_000L)
+        val timedOutTokens = mutableListOf<Long>()
+        val token = guard.tryAcquire { timedOutTokens.add(it) }!!
+
+        // Simulate Camera2 HAL stall -> watchdog fires
+        scheduled.single().invoke()
+        assertEquals(listOf(token), timedOutTokens)
+        assertTrue(!guard.isInFlight())
+
+        // Late HAL callback for timed-out token must be ignored
+        assertTrue(!guard.release(token))
+
+        // New capture can proceed immediately after recovery
+        val next = guard.tryAcquire { timedOutTokens.add(it) }
+        assertTrue(next != null)
+        assertTrue(guard.release(next!!))
+    }
+
+    @Test
+    fun thumbnailCoalescerDropsIntermediateRapidShotsAndDeliversLatest() {
+        val decodeQueue = mutableListOf<Runnable>()
+        val deliverQueue = mutableListOf<Runnable>()
+        val decodeExecutor = java.util.concurrent.Executor { decodeQueue.add(it) }
+        val deliverExecutor = java.util.concurrent.Executor { deliverQueue.add(it) }
+
+        val decodedInputs = mutableListOf<String>()
+        val delivered = mutableListOf<String?>()
+        val discarded = mutableListOf<String>()
+        var cancelCalls = 0
+
+        val coalescer = ThumbnailCoalescer<String, String>(
+            decodeExecutor = decodeExecutor,
+            deliverExecutor = deliverExecutor,
+            decoder = { req, _ ->
+                decodedInputs.add(req)
+                "thumb:$req"
+            },
+            onDiscard = { discarded.add(it) },
+            onCancelInFlight = { cancelCalls++ }
+        )
+
+        // Rapidly submit 3 shots before worker drains
+        coalescer.submit("shot1") { delivered.add(it) }
+        coalescer.submit("shot2") { delivered.add(it) }
+        coalescer.submit("shot3") { delivered.add(it) }
+
+        assertEquals(1, decodeQueue.size)
+        decodeQueue.removeAt(0).run()
+
+        // Intermediate shots 1 and 2 were skipped; only shot3 was decoded
+        assertEquals(listOf("shot3"), decodedInputs)
+        assertEquals(1, deliverQueue.size)
+        deliverQueue.removeAt(0).run()
+        assertEquals(listOf("thumb:shot3"), delivered)
+        assertTrue(discarded.isEmpty())
+        assertEquals(0, cancelCalls)
+    }
+
+    @Test
+    fun rapidCaptureHelpersRespectPrecaptureAndThumbnailDownsampling() {
+        assertTrue(
+            CameraEngine.shouldAvoidPrecaptureLock(
+                photoMode = PhotoQualityMode.FAST,
+                flashMode = 2, // OFF
+                isAeAfLocked = false
+            )
+        )
+        assertTrue(
+            !CameraEngine.shouldAvoidPrecaptureLock(
+                photoMode = PhotoQualityMode.FAST,
+                flashMode = 1, // ON
+                isAeAfLocked = false
+            )
+        )
+        assertTrue(
+            CameraEngine.shouldAvoidPrecaptureLock(
+                photoMode = PhotoQualityMode.QUALITY,
+                flashMode = 2,
+                isAeAfLocked = true
+            )
+        )
+        assertEquals(6_000L, CameraEngine.CAPTURE_WATCHDOG_TIMEOUT_MS)
+
+        assertEquals(16, HdEnhancer.computeThumbnailSampleSize(4000, 3000, targetSizePx = 160))
+        assertEquals(4, HdEnhancer.computeThumbnailSampleSize(1280, 720, targetSizePx = 160))
+        assertEquals(1, HdEnhancer.computeThumbnailSampleSize(160, 120, targetSizePx = 160))
+    }
 }

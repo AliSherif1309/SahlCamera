@@ -26,12 +26,15 @@ object HdEnhancer {
     private val enhancePool = Executors.newFixedThreadPool(workerCount)
 
     fun extractBytesAndClose(image: ImageProxy): Pair<ByteArray, Int> {
-        val buffer: ByteBuffer = image.planes[0].buffer
-        val bytes = ByteArray(buffer.remaining())
-        buffer.get(bytes)
-        val rotation = image.imageInfo.rotationDegrees
-        image.close()
-        return bytes to rotation
+        return try {
+            val buffer: ByteBuffer = image.planes[0].buffer
+            val bytes = ByteArray(buffer.remaining())
+            buffer.get(bytes)
+            val rotation = image.imageInfo.rotationDegrees
+            bytes to rotation
+        } finally {
+            image.close()
+        }
     }
 
     /**
@@ -219,12 +222,26 @@ object HdEnhancer {
         return pixels
     }
 
+    fun computeThumbnailSampleSize(width: Int, height: Int, targetSizePx: Int = 160): Int {
+        if (width <= 0 || height <= 0 || targetSizePx <= 0) return 1
+        var sample = 1
+        val minDim = minOf(width, height)
+        while ((minDim / (sample * 2)) >= targetSizePx) {
+            sample *= 2
+        }
+        return sample.coerceAtLeast(1)
+    }
+
     fun decodeQuickThumbnail(
         jpegBytes: ByteArray,
         rotationDegrees: Int,
-        mirrorHorizontal: Boolean
+        mirrorHorizontal: Boolean,
+        targetSizePx: Int = 160
     ): Bitmap? {
-        val opts = BitmapFactory.Options().apply { inSampleSize = 16 }
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, bounds)
+        val sample = computeThumbnailSampleSize(bounds.outWidth, bounds.outHeight, targetSizePx)
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         val decoded = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts) ?: return null
         if (rotationDegrees == 0 && !mirrorHorizontal) return decoded
         val m = Matrix()
