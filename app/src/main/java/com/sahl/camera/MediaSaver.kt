@@ -81,8 +81,12 @@ object MediaSaver {
 
     data class LatestMedia(val uri: Uri, val isVideo: Boolean, val thumbnail: Bitmap?)
 
-    fun loadThumbnailForUri(context: Context, uri: Uri): Bitmap? = try {
-        context.contentResolver.loadThumbnail(uri, Size(160, 160), null)
+    fun loadThumbnailForUri(
+        context: Context,
+        uri: Uri,
+        cancellationSignal: android.os.CancellationSignal? = null
+    ): Bitmap? = try {
+        context.contentResolver.loadThumbnail(uri, Size(160, 160), cancellationSignal)
     } catch (_: Exception) {
         null
     }

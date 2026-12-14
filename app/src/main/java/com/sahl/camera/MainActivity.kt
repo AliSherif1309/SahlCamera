@@ -17,6 +17,7 @@ import android.location.LocationManager
 import android.net.Uri
 import android.net.wifi.WifiNetworkSuggestion
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.CountDownTimer
 import android.os.Handler
 import android.os.Looper
@@ -57,6 +58,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.ln
 
@@ -76,6 +78,28 @@ class MainActivity : ComponentActivity() {
     private val shutterAudio = MediaSaver.ShutterAudio()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val backgroundExecutor: ExecutorService = Executors.newFixedThreadPool(2)
+    private val thumbnailExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val activeThumbnailSignal = AtomicReference<CancellationSignal?>(null)
+    private val thumbnailCoalescer = ThumbnailCoalescer<Uri, Bitmap>(
+        decodeExecutor = thumbnailExecutor,
+        deliverExecutor = { task -> mainHandler.post(task) },
+        decoder = { uri, isSuperseded ->
+            if (isSuperseded()) return@ThumbnailCoalescer null
+            val signal = CancellationSignal()
+            activeThumbnailSignal.getAndSet(signal)?.cancel()
+            try {
+                if (isSuperseded()) {
+                    signal.cancel()
+                    return@ThumbnailCoalescer null
+                }
+                MediaSaver.loadThumbnailForUri(this, uri, signal)
+            } finally {
+                activeThumbnailSignal.compareAndSet(signal, null)
+            }
+        },
+        onDiscard = { bmp -> bmp.recycle() },
+        onCancelInFlight = { activeThumbnailSignal.getAndSet(null)?.cancel() }
+    )
 
     private lateinit var rootLayout: FrameLayout
     private lateinit var permissionOverlay: LinearLayout
@@ -371,6 +395,8 @@ class MainActivity : ComponentActivity() {
         cameraEngine.release()
         isRecording = false
         updateKeepScreenOn(false)
+        thumbnailCoalescer.cancelAll()
+        thumbnailExecutor.shutdownNow()
         backgroundExecutor.shutdown()
         super.onDestroy()
     }
@@ -1766,7 +1792,7 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        if (photoCaptureInFlight || countDownTimer != null || burstActive.get()) return
+        if (photoCaptureInFlight || cameraEngine.isCaptureInFlight() || countDownTimer != null || burstActive.get()) return
         val delaySec = prefs.timerSeconds
         if (delaySec > 0 && countDownTimer == null) {
             timerCountdownText.visibility = View.VISIBLE
@@ -1787,7 +1813,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun executePhotoCapture() {
-        if (photoCaptureInFlight || !isActivityResumed || isDestroyed || isFinishing || isVideoMode) return
+        if (photoCaptureInFlight || cameraEngine.isCaptureInFlight() || !isActivityResumed || isDestroyed || isFinishing || isVideoMode) return
         val generation = ++photoCaptureGeneration
         photoCaptureInFlight = true
         photoFeedbackPlayed = false
@@ -1958,7 +1984,7 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        cameraEngine.takePhoto(
+        val started = cameraEngine.takePhoto(
             folder = prefs.saveFolder,
             mirrorFront = prefs.mirrorFront,
             location = loc,
@@ -1975,6 +2001,13 @@ class MainActivity : ComponentActivity() {
             onSaved = onSaved,
             onFailed = onFailed
         )
+        if (!started) {
+            if (!isExternalImageIntent) {
+                pendingPhotoSaves = (pendingPhotoSaves - 1).coerceAtLeast(0)
+                if (pendingPhotoSaves == 0) openGalleryWhenSaved = false
+            }
+            finishPhotoCapture(generation)
+        }
         } catch (e: Exception) {
             onFailed(e.message.orEmpty())
         }
@@ -2002,12 +2035,16 @@ class MainActivity : ComponentActivity() {
         recordSessionItem(uri, isVideo)
         lastMediaUri = uri
         lastMediaIsVideo = isVideo
-        submitBackground {
-            val bmp = MediaSaver.loadThumbnailForUri(this, uri)
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                if (bmp != null) btnThumbnail.setImageBitmap(bmp)
-                else refreshThumbnail()
+        if (isFinishing || isDestroyed) return
+        thumbnailCoalescer.submit(uri) { bmp ->
+            if (isFinishing || isDestroyed) {
+                bmp?.recycle()
+                return@submit
+            }
+            if (bmp != null) {
+                btnThumbnail.setImageBitmap(bmp)
+            } else {
+                refreshThumbnail()
             }
         }
     }
