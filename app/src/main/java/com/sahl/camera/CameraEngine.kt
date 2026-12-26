@@ -1044,7 +1044,7 @@ class CameraEngine(
                                             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE)
                                         } catch (_: Throwable) { }
                                         if (quickThumbSeq.get() == thumbSeq) {
-                                            HdEnhancer.decodeQuickThumbnail(bytes, rot, mirror)?.let { quick ->
+                                            HdEnhancer.decodeQuickThumbnail(bytes, rot, mirror, photoLook = photoLook)?.let { quick ->
                                                 if (quickThumbSeq.get() == thumbSeq) {
                                                     mainExecutor.execute {
                                                         if (quickThumbSeq.get() == thumbSeq) {

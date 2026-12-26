@@ -11,8 +11,8 @@ android {
         applicationId = "com.sahl.camera"
         minSdk = 30
         targetSdk = 35
-        // Default strictly above latest GitHub Release (v1.101 -> v1.102)
-        val run = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 102).coerceAtLeast(102)
+        // Default strictly above latest GitHub Release (v1.102 -> v1.103)
+        val run = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 103).coerceAtLeast(103)
         versionCode = run
         versionName = "1.$run"
     }

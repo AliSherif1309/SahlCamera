@@ -47,6 +47,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -127,6 +128,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var quickDrawerContainer: FrameLayout
     private var isQuickDrawerOpen = false
 
+    private lateinit var topCenterOverlayStack: LinearLayout
     private lateinit var qrBanner: LinearLayout
     private lateinit var qrBannerText: TextView
     private lateinit var aeAfLockPill: LinearLayout
@@ -154,6 +156,7 @@ class MainActivity : ComponentActivity() {
     private var intervalShotsTaken = 0
     private var intervalSecondsLeft = 0
     private var intervalTickRunnable: Runnable? = null
+    private var intervalFinishRunnable: Runnable? = null
 
     private lateinit var proPanel: LinearLayout
     private lateinit var proControlRow: LinearLayout
@@ -269,6 +272,20 @@ class MainActivity : ComponentActivity() {
                 }
             }
         )
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    isQuickDrawerOpen -> toggleQuickDrawer(false)
+                    isLooksBarOpen -> toggleLooksBar(false)
+                    intervalRunning -> stopIntervalCapture(showToast = true)
+                    else -> {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            }
+        })
 
         buildUi()
 
@@ -924,13 +941,16 @@ class MainActivity : ComponentActivity() {
                 lastQrText?.let { showQrDialog(it) }
             }
         }
-        root.addView(
-            qrBanner,
-            FrameLayout.LayoutParams(-2, -2).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                topMargin = (12 * dp).toInt()
+        topCenterOverlayStack = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        val pillMarginLp = {
+            LinearLayout.LayoutParams(-2, -2).apply {
+                bottomMargin = (6 * dp).toInt()
             }
-        )
+        }
+        topCenterOverlayStack.addView(qrBanner, pillMarginLp())
 
         // Compact AE/AF LOCK pill (tap to unlock)
         aeAfLockPill = LinearLayout(this).apply {
@@ -944,7 +964,7 @@ class MainActivity : ComponentActivity() {
                 strokeColor = gold,
                 strokeWidthDp = 1.5f
             )
-            contentDescription = "AE/AF Lock"
+            contentDescription = getString(R.string.ae_af_lock_label)
             addView(
                 SahlUi.iconView(
                     c = this@MainActivity,
@@ -968,13 +988,7 @@ class MainActivity : ComponentActivity() {
                 focusRingView.hide()
             }
         }
-        root.addView(
-            aeAfLockPill,
-            FrameLayout.LayoutParams(-2, -2).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                topMargin = (12 * dp).toInt()
-            }
-        )
+        topCenterOverlayStack.addView(aeAfLockPill, pillMarginLp())
 
         // Non-intrusive focus hint pill (e.g. "Manual focus active")
         focusHintPill = TextView(this).apply {
@@ -985,13 +999,7 @@ class MainActivity : ComponentActivity() {
             background = SahlUi.roundedDrawable(hudPanel, 14 * dp, hudBorder, (1 * dp).toInt().coerceAtLeast(1))
             visibility = View.GONE
         }
-        root.addView(
-            focusHintPill,
-            FrameLayout.LayoutParams(-2, -2).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                topMargin = (12 * dp).toInt()
-            }
-        )
+        topCenterOverlayStack.addView(focusHintPill, pillMarginLp())
 
         // Smart Low-Light Night Nudge Pill (1-tap switch to Night when dark)
         lowLightPill = TextView(this).apply {
@@ -1018,13 +1026,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        root.addView(
-            lowLightPill,
-            FrameLayout.LayoutParams(-2, -2).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                topMargin = (12 * dp).toInt()
-            }
-        )
+        topCenterOverlayStack.addView(lowLightPill, pillMarginLp())
 
         // Live Pro Exposure Telemetry Pill (ISO · Shutter · Aperture)
         telemetryPill = TextView(this).apply {
@@ -1054,8 +1056,10 @@ class MainActivity : ComponentActivity() {
             background = SahlUi.roundedDrawable(hudPanel, 16 * dp, gold, (1 * dp).toInt().coerceAtLeast(1))
             visibility = View.GONE
         }
+        topCenterOverlayStack.addView(docHintPill, pillMarginLp())
+
         root.addView(
-            docHintPill,
+            topCenterOverlayStack,
             FrameLayout.LayoutParams(-2, -2).apply {
                 gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
                 topMargin = (12 * dp).toInt()
@@ -1606,7 +1610,11 @@ class MainActivity : ComponentActivity() {
 
     private fun applyLiveLookPreview() {
         if (!::previewView.isInitialized) return
-        val effectiveLook = if (currentMode == CameraMode.PHOTO) prefs.photoLook else PhotoLook.NATURAL
+        val effectiveLook = if (currentMode == CameraMode.PHOTO && !isExternalImageIntent && !isExternalVideoIntent) {
+            prefs.photoLook
+        } else {
+            PhotoLook.NATURAL
+        }
         if (effectiveLook == PhotoLook.NATURAL) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 previewView.setRenderEffect(null)
@@ -1928,7 +1936,7 @@ class MainActivity : ComponentActivity() {
             styleHudPill(btnQuality, active = prefs.photoMode == PhotoQualityMode.HDR || prefs.photoMode == PhotoQualityMode.NIGHT)
         }
 
-        btnLooks.container.visibility = if (currentMode == CameraMode.PHOTO) View.VISIBLE else View.GONE
+        btnLooks.container.visibility = if (currentMode == CameraMode.PHOTO && !isExternalImageIntent && !isExternalVideoIntent) View.VISIBLE else View.GONE
         btnLooks.label?.text = prefs.photoLook.label(SahlUi.isArabic(this))
         styleHudPill(btnLooks, active = isLooksBarOpen || prefs.photoLook != PhotoLook.NATURAL)
 
@@ -2004,7 +2012,7 @@ class MainActivity : ComponentActivity() {
                         }
                         startActivity(intent)
                     } catch (_: Exception) {
-                        Toast.makeText(this, "Sahl Tools not installed", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, SahlUi.tr(this, "Sahl Tools not installed", "تطبيق أدوات سهل غير مثبّت"), Toast.LENGTH_SHORT).show()
                     }
                 })
             }
@@ -2214,12 +2222,8 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (::quickDrawerContainer.isInitialized) updateTopMargin(quickDrawerContainer, topH + SahlUi.dp(this, 4f))
-        if (::qrBanner.isInitialized) updateTopMargin(qrBanner, topOverlayMargin)
-        if (::aeAfLockPill.isInitialized) updateTopMargin(aeAfLockPill, topOverlayMargin)
-        if (::focusHintPill.isInitialized) updateTopMargin(focusHintPill, topOverlayMargin)
-        if (::lowLightPill.isInitialized) updateTopMargin(lowLightPill, topOverlayMargin)
+        if (::topCenterOverlayStack.isInitialized) updateTopMargin(topCenterOverlayStack, topOverlayMargin)
         if (::telemetryPill.isInitialized) updateTopMargin(telemetryPill, topOverlayMargin)
-        if (::docHintPill.isInitialized) updateTopMargin(docHintPill, topOverlayMargin)
         if (::histogramView.isInitialized) updateTopMargin(histogramView, topOverlayMargin)
 
         val badgeTop = maxOf(lastTopSafeInset + SahlUi.dp(this, 56f), topH + SahlUi.dp(this, 8f))
@@ -2294,6 +2298,8 @@ class MainActivity : ComponentActivity() {
     private fun startIntervalCapture() {
         if (intervalRunning) return
         toggleQuickDrawer(false)
+        intervalFinishRunnable?.let { mainHandler.removeCallbacks(it) }
+        intervalFinishRunnable = null
         intervalRunning = true
         intervalShotsTaken = 0
         intervalSecondsLeft = 0
@@ -2310,6 +2316,9 @@ class MainActivity : ComponentActivity() {
                     stopIntervalCapture(showToast = true)
                     return
                 }
+                if (intervalSecondsLeft > 0) {
+                    intervalSecondsLeft--
+                }
                 if (intervalSecondsLeft <= 0) {
                     if (!photoCaptureInFlight && !cameraEngine.isCaptureInFlight()) {
                         intervalShotsTaken++
@@ -2317,12 +2326,16 @@ class MainActivity : ComponentActivity() {
                         updateIntervalBadge()
                         executePhotoCapture()
                         if (target > 0 && intervalShotsTaken >= target) {
-                            mainHandler.postDelayed({ stopIntervalCapture(showToast = true) }, 700L)
+                            val finish = Runnable {
+                                intervalFinishRunnable = null
+                                stopIntervalCapture(showToast = true)
+                            }
+                            intervalFinishRunnable = finish
+                            mainHandler.postDelayed(finish, 700L)
                             return
                         }
                     }
                 } else {
-                    intervalSecondsLeft--
                     updateIntervalBadge()
                 }
                 mainHandler.postDelayed(this, 1000L)
@@ -2337,6 +2350,8 @@ class MainActivity : ComponentActivity() {
         intervalRunning = false
         intervalTickRunnable?.let { mainHandler.removeCallbacks(it) }
         intervalTickRunnable = null
+        intervalFinishRunnable?.let { mainHandler.removeCallbacks(it) }
+        intervalFinishRunnable = null
         if (::intervalBadge.isInitialized) intervalBadge.visibility = View.GONE
         if (::topScroll.isInitialized) topScroll.visibility = View.VISIBLE
         if (wasRunning) {
@@ -2358,8 +2373,10 @@ class MainActivity : ComponentActivity() {
         val generation = ++photoCaptureGeneration
         photoCaptureInFlight = true
         photoFeedbackPlayed = false
-        btnShutter.isEnabled = false
-        shutterInner.alpha = 0.72f
+        if (!intervalRunning) {
+            btnShutter.isEnabled = false
+            shutterInner.alpha = 0.72f
+        }
         val started = cameraEngine.captureBytesForScan(
             mirrorFront = prefs.mirrorFront,
             onCaptureStarted = { photoExposureStarted(generation) },
@@ -2488,8 +2505,10 @@ class MainActivity : ComponentActivity() {
         val generation = ++photoCaptureGeneration
         photoCaptureInFlight = true
         photoFeedbackPlayed = false
-        btnShutter.isEnabled = false
-        shutterInner.alpha = 0.72f
+        if (!intervalRunning) {
+            btnShutter.isEnabled = false
+            shutterInner.alpha = 0.72f
+        }
         btnShutter.contentDescription = SahlUi.tr(this, "Capturing — hold steady", "جارٍ الالتقاط — ثبّت الهاتف")
         try {
             val isFront = cameraEngine.lensFacing == CameraSelector.LENS_FACING_FRONT
@@ -2599,7 +2618,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val shouldEnhanceHd = prefs.photoMode == PhotoQualityMode.QUALITY
-        val activeLook = if (currentMode == CameraMode.PHOTO) prefs.photoLook else PhotoLook.NATURAL
+        val activeLook = if (currentMode == CameraMode.PHOTO && !isExternalImageIntent && !isExternalVideoIntent) prefs.photoLook else PhotoLook.NATURAL
         val loc = if (prefs.saveLocation && !prefs.stripMetadata) getLastKnownLocation() else null
         if (!isExternalImageIntent) {
             pendingPhotoSaves++
@@ -2848,7 +2867,7 @@ class MainActivity : ComponentActivity() {
             try {
                 startActivity(intent)
             } catch (_: Exception) {
-                Toast.makeText(this, "No contacts app found", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, SahlUi.tr(this, "No contacts app found", "لم يُعثر على تطبيق جهات اتصال"), Toast.LENGTH_SHORT).show()
             }
         }
     }
