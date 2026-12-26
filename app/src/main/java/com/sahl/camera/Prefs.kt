@@ -19,10 +19,32 @@ enum class PhotoQualityMode(val id: Int) {
 enum class GridMode(val id: Int) {
     OFF(0),
     THREE_BY_THREE(1),
-    GOLDEN_RATIO(2);
+    GOLDEN_RATIO(2),
+    DIAGONAL(3);
 
     companion object {
         fun fromId(id: Int) = entries.firstOrNull { it.id == id } ?: OFF
+    }
+}
+
+enum class CameraMode(val id: Int) {
+    SCAN(0),
+    PHOTO(1),
+    VIDEO(2),
+    INTERVAL(3);
+
+    companion object {
+        fun fromId(id: Int) = entries.firstOrNull { it.id == id } ?: PHOTO
+    }
+}
+
+enum class VolumeKeyAction(val id: Int) {
+    SHUTTER(0),
+    ZOOM(1),
+    OFF(2);
+
+    companion object {
+        fun fromId(id: Int) = entries.firstOrNull { it.id == id } ?: SHUTTER
     }
 }
 
@@ -110,6 +132,34 @@ class Prefs(context: Context) {
     var stripMetadata: Boolean
         get() = sp.getBoolean("strip_metadata", false)
         set(v) = sp.edit().putBoolean("strip_metadata", v).apply()
+
+    var horizonLevel: Boolean
+        get() = sp.getBoolean("horizon_level", true)
+        set(v) = sp.edit().putBoolean("horizon_level", v).apply()
+
+    var photoLook: PhotoLook
+        get() = PhotoLook.fromId(sp.getInt("photo_look", PhotoLook.NATURAL.id))
+        set(v) = sp.edit().putInt("photo_look", v.id).apply()
+
+    var volumeKeyAction: VolumeKeyAction
+        get() = VolumeKeyAction.fromId(sp.getInt("volume_key_action", VolumeKeyAction.SHUTTER.id))
+        set(v) = sp.edit().putInt("volume_key_action", v.id).apply()
+
+    var documentFinish: DocumentFinish
+        get() = DocumentFinish.fromId(sp.getInt("document_finish", DocumentFinish.CLEAN_COLOR.id))
+        set(v) = sp.edit().putInt("document_finish", v.id).apply()
+
+    var intervalSeconds: Int
+        get() = sp.getInt("interval_seconds", 3)
+        set(v) = sp.edit().putInt("interval_seconds", v).apply()
+
+    var intervalCount: Int
+        get() = sp.getInt("interval_count", 10) // 0 = unlimited
+        set(v) = sp.edit().putInt("interval_count", v).apply()
+
+    var muteVideoAudio: Boolean
+        get() = sp.getBoolean("mute_video_audio", false)
+        set(v) = sp.edit().putBoolean("mute_video_audio", v).apply()
 }
 
 data class QrHistoryEntry(

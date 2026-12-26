@@ -295,6 +295,13 @@ object CameraBackup {
             put("video_stabilization", p.videoStabilization)
             put("video_fps_60", p.videoFps60)
             put("strip_metadata", p.stripMetadata)
+            put("horizon_level", p.horizonLevel)
+            put("photo_look", p.photoLook.id)
+            put("volume_key_action", p.volumeKeyAction.id)
+            put("document_finish", p.documentFinish.id)
+            put("interval_seconds", p.intervalSeconds)
+            put("interval_count", p.intervalCount)
+            put("mute_video_audio", p.muteVideoAudio)
         }
         val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         for ((k, v) in sp.all) {
