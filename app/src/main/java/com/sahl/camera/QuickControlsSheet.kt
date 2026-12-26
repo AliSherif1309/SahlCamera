@@ -221,13 +221,15 @@ object QuickControlsDrawer {
                 state.aspectRatio != PhotoAspectRatio.RATIO_4_3,
                 callbacks::onCycleAspect
             ))
-            row1.addView(tile(
-                R.drawable.ic_timer,
-                activity.getString(R.string.quick_timer),
-                timerValue,
-                state.timerSeconds > 0,
-                callbacks::onCycleTimer
-            ))
+            if (state.mode == CameraMode.PHOTO) {
+                row1.addView(tile(
+                    R.drawable.ic_timer,
+                    activity.getString(R.string.quick_timer),
+                    timerValue,
+                    state.timerSeconds > 0,
+                    callbacks::onCycleTimer
+                ))
+            }
             row1.addView(tile(
                 R.drawable.ic_grid,
                 activity.getString(R.string.quick_grid),
@@ -318,6 +320,7 @@ object DocumentReviewSheet {
         var renderedBitmap: Bitmap? = null
         var activeFinish: DocumentFinish = initialFinish
         var renderSeq = 0
+        var exportInFlight = false
 
         val dialog = Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -405,29 +408,29 @@ object DocumentReviewSheet {
             val src = workingSource
             val finish = activeFinish
             spinner.visibility = View.VISIBLE
-            executor.execute {
-                val out = try {
-                    DocumentScanner.renderFinish(src, finish)
-                } catch (_: Exception) {
-                    null
-                }
-                activity.runOnUiThread {
-                    if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) {
-                        out?.recycle()
-                        return@runOnUiThread
+            try {
+                executor.execute {
+                    val out = try {
+                        DocumentScanner.renderFinish(src, finish)
+                    } catch (_: Exception) {
+                        null
                     }
-                    if (seq != renderSeq) {
-                        out?.recycle()
-                        return@runOnUiThread
-                    }
-                    spinner.visibility = View.GONE
-                    if (out != null) {
-                        val old = renderedBitmap
-                        renderedBitmap = out
-                        imageView.setImageBitmap(out)
-                        if (old != null && old !== out && old !== workingSource) old.recycle()
+                    activity.runOnUiThread {
+                        if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) {
+                            return@runOnUiThread
+                        }
+                        if (seq != renderSeq) {
+                            return@runOnUiThread
+                        }
+                        spinner.visibility = View.GONE
+                        if (out != null) {
+                            renderedBitmap = out
+                            imageView.setImageBitmap(out)
+                        }
                     }
                 }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                spinner.visibility = View.GONE
             }
         }
 
@@ -442,7 +445,7 @@ object DocumentReviewSheet {
                     marginEnd = (4 * dp).toInt()
                 }
                 setOnClickListener {
-                    if (activeFinish == finish) return@setOnClickListener
+                    if (exportInFlight || activeFinish == finish) return@setOnClickListener
                     activeFinish = finish
                     onFinishChanged(finish)
                     styleFinishChips()
@@ -455,14 +458,12 @@ object DocumentReviewSheet {
         styleFinishChips()
 
         btnRotate.setOnClickListener {
+            if (exportInFlight) return@setOnClickListener
             val src = workingSource
             val m = Matrix().apply { postRotate(90f) }
             try {
                 val rotated = Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, false)
-                if (rotated !== src) {
-                    workingSource = rotated
-                    src.recycle()
-                }
+                workingSource = rotated
                 renderCurrent()
             } catch (_: OutOfMemoryError) { }
         }
@@ -472,51 +473,76 @@ object DocumentReviewSheet {
             gravity = Gravity.CENTER
         }
 
-        val btnSavePhoto = SahlUi.pillButton(
+        lateinit var btnSavePhoto: TextView
+        lateinit var btnExportPdf: TextView
+
+        fun setExportBusy(busy: Boolean) {
+            exportInFlight = busy
+            spinner.visibility = if (busy) View.VISIBLE else View.GONE
+            btnSavePhoto.isEnabled = !busy
+            btnExportPdf.isEnabled = !busy
+            btnRotate.isEnabled = !busy
+            btnSavePhoto.alpha = if (busy) 0.6f else 1f
+            btnExportPdf.alpha = if (busy) 0.6f else 1f
+        }
+
+        btnSavePhoto = SahlUi.pillButton(
             activity,
             activity.getString(R.string.doc_save_photo),
             SahlUi.PillStyle.TONAL
         ) {
+            if (exportInFlight) return@pillButton
             val bmp = renderedBitmap ?: workingSource
-            spinner.visibility = View.VISIBLE
-            executor.execute {
-                val uri = HdEnhancer.saveBitmapToMediaStore(
-                    context = activity,
-                    bmp = bmp,
-                    folder = saveFolder,
-                    stripMetadata = stripMetadata
-                )
-                activity.runOnUiThread {
-                    spinner.visibility = View.GONE
-                    if (uri != null) {
-                        onPhotoSaved(uri)
-                        Toast.makeText(activity, activity.getString(R.string.saved_photo), Toast.LENGTH_SHORT).show()
-                        dialog.dismiss()
-                    } else {
-                        Toast.makeText(activity, activity.getString(R.string.capture_failed), Toast.LENGTH_SHORT).show()
+            setExportBusy(true)
+            try {
+                executor.execute {
+                    val uri = HdEnhancer.saveBitmapToMediaStore(
+                        context = activity,
+                        bmp = bmp,
+                        folder = saveFolder,
+                        stripMetadata = stripMetadata
+                    )
+                    activity.runOnUiThread {
+                        if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                        setExportBusy(false)
+                        if (uri != null) {
+                            onPhotoSaved(uri)
+                            Toast.makeText(activity, activity.getString(R.string.saved_photo), Toast.LENGTH_SHORT).show()
+                            if (dialog.isShowing) dialog.dismiss()
+                        } else {
+                            Toast.makeText(activity, activity.getString(R.string.capture_failed), Toast.LENGTH_SHORT).show()
+                        }
                     }
                 }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                setExportBusy(false)
             }
         }
-        val btnExportPdf = SahlUi.pillButton(
+        btnExportPdf = SahlUi.pillButton(
             activity,
             activity.getString(R.string.doc_export_pdf),
             SahlUi.PillStyle.PRIMARY
         ) {
+            if (exportInFlight) return@pillButton
             val bmp = renderedBitmap ?: workingSource
-            spinner.visibility = View.VISIBLE
-            executor.execute {
-                val pdfUri = DocumentScanner.exportBitmapAsPdf(activity, bmp)
-                activity.runOnUiThread {
-                    spinner.visibility = View.GONE
-                    if (pdfUri != null) {
-                        Toast.makeText(activity, activity.getString(R.string.doc_pdf_saved), Toast.LENGTH_SHORT).show()
-                        openOrOfferPdf(activity, pdfUri)
-                        dialog.dismiss()
-                    } else {
-                        Toast.makeText(activity, activity.getString(R.string.doc_pdf_failed), Toast.LENGTH_SHORT).show()
+            setExportBusy(true)
+            try {
+                executor.execute {
+                    val pdfUri = DocumentScanner.exportBitmapAsPdf(activity, bmp)
+                    activity.runOnUiThread {
+                        if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                        setExportBusy(false)
+                        if (pdfUri != null) {
+                            Toast.makeText(activity, activity.getString(R.string.doc_pdf_saved), Toast.LENGTH_SHORT).show()
+                            openOrOfferPdf(activity, pdfUri)
+                            if (dialog.isShowing) dialog.dismiss()
+                        } else {
+                            Toast.makeText(activity, activity.getString(R.string.doc_pdf_failed), Toast.LENGTH_SHORT).show()
+                        }
                     }
                 }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                setExportBusy(false)
             }
         }
         actionRow.addView(btnSavePhoto, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = (8 * dp).toInt() })
@@ -542,10 +568,8 @@ object DocumentReviewSheet {
 
         dialog.setOnDismissListener {
             renderSeq++
-            val r = renderedBitmap
+            imageView.setImageDrawable(null)
             renderedBitmap = null
-            if (r != null && r !== workingSource && !r.isRecycled) r.recycle()
-            if (!workingSource.isRecycled) workingSource.recycle()
         }
 
         dialog.setContentView(root)

@@ -433,13 +433,19 @@ object SessionPreview {
             sessionItems.getOrNull(currentIndex)?.let { showExifInspector(it) }
         }
 
+        var pdfExportInFlight = false
         fun exportCurrentAsPdf(item: SessionItem) {
-            if (item.isVideo) return
+            if (item.isVideo || pdfExportInFlight) return
+            pdfExportInFlight = true
+            btnPdfChip.isEnabled = false
             loadingSpinner.visibility = View.VISIBLE
             try {
                 executor.execute {
                     val pdfUri = DocumentScanner.exportImageUriAsPdf(activity, item.uri)
                     activity.runOnUiThread {
+                        pdfExportInFlight = false
+                        if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                        btnPdfChip.isEnabled = true
                         loadingSpinner.visibility = View.GONE
                         if (pdfUri != null) {
                             Toast.makeText(activity, activity.getString(R.string.doc_pdf_saved), Toast.LENGTH_SHORT).show()
@@ -450,6 +456,8 @@ object SessionPreview {
                     }
                 }
             } catch (_: RejectedExecutionException) {
+                pdfExportInFlight = false
+                btnPdfChip.isEnabled = true
                 loadingSpinner.visibility = View.GONE
             }
         }
@@ -767,7 +775,7 @@ object SessionPreview {
         val baseTopPad = SahlUi.dp(activity, 12f)
         val baseBottomPad = SahlUi.dp(activity, 18f)
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
-            val status = insets.getInsets(WindowInsetsCompat.Type.statusBars())
+            val status = insets.getInsets(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout())
             val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
             topBar.setPadding(
                 baseHPad + maxOf(status.left, nav.left),

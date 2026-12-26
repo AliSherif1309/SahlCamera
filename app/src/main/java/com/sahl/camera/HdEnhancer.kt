@@ -236,19 +236,39 @@ object HdEnhancer {
         jpegBytes: ByteArray,
         rotationDegrees: Int,
         mirrorHorizontal: Boolean,
-        targetSizePx: Int = 160
+        targetSizePx: Int = 160,
+        photoLook: PhotoLook = PhotoLook.NATURAL
     ): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, bounds)
         val sample = computeThumbnailSampleSize(bounds.outWidth, bounds.outHeight, targetSizePx)
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inMutable = photoLook != PhotoLook.NATURAL
+        }
         val decoded = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts) ?: return null
-        if (rotationDegrees == 0 && !mirrorHorizontal) return decoded
-        val m = Matrix()
-        if (rotationDegrees != 0) m.postRotate(rotationDegrees.toFloat())
-        if (mirrorHorizontal) m.postScale(-1f, 1f)
-        return Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true).also {
-            if (it !== decoded) decoded.recycle()
+        val oriented = if (rotationDegrees == 0 && !mirrorHorizontal) {
+            decoded
+        } else {
+            val m = Matrix()
+            if (rotationDegrees != 0) m.postRotate(rotationDegrees.toFloat())
+            if (mirrorHorizontal) m.postScale(-1f, 1f)
+            Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true).also {
+                if (it !== decoded) decoded.recycle()
+            }
+        }
+        if (photoLook == PhotoLook.NATURAL) return oriented
+        val w = oriented.width
+        val h = oriented.height
+        val px = IntArray(w * h)
+        oriented.getPixels(px, 0, w, 0, 0, w, h)
+        PhotoLook.applyLookInPlace(px, photoLook)
+        return if (oriented.isMutable) {
+            oriented.setPixels(px, 0, w, 0, 0, w, h)
+            oriented
+        } else {
+            oriented.recycle()
+            Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
         }
     }
 

@@ -114,6 +114,11 @@ class ZoomRulerView(context: Context) : View(context) {
         }
     }
 
+    override fun onDetachedFromWindow() {
+        removeCallbacks(collapseRunnable)
+        super.onDetachedFromWindow()
+    }
+
     fun setZoomRange(minZ: Float, maxZ: Float, curZ: Float) {
         minZoom = minZ.coerceAtLeast(0.1f)
         maxZoom = maxZ.coerceAtLeast(minZoom)
