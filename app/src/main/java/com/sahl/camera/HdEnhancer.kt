@@ -261,7 +261,8 @@ object HdEnhancer {
         location: Location? = null,
         stripMetadata: Boolean = false,
         cropToSquare: Boolean = false,
-        applyEnhancement: Boolean = true
+        applyEnhancement: Boolean = true,
+        photoLook: PhotoLook = PhotoLook.NATURAL
     ): Uri? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, bounds)
@@ -299,18 +300,24 @@ object HdEnhancer {
             cropped
         }
 
-        val outBmp = if (applyEnhancement) {
+        val needsPixels = applyEnhancement || photoLook != PhotoLook.NATURAL
+        val outBmp = if (needsPixels) {
             val w = squared.width
             val h = squared.height
             val pixels = IntArray(w * h)
             squared.getPixels(pixels, 0, w, 0, 0, w, h)
-            val enhanced = enhancePixels(pixels, w, h)
+            if (applyEnhancement) {
+                enhancePixels(pixels, w, h)
+            }
+            if (photoLook != PhotoLook.NATURAL) {
+                applyLookParallel(pixels, photoLook)
+            }
             if (squared.isMutable) {
-                squared.setPixels(enhanced, 0, w, 0, 0, w, h)
+                squared.setPixels(pixels, 0, w, 0, 0, w, h)
                 squared
             } else {
                 squared.recycle()
-                Bitmap.createBitmap(enhanced, w, h, Bitmap.Config.ARGB_8888)
+                Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
             }
         } else {
             squared
@@ -328,7 +335,33 @@ object HdEnhancer {
         }
     }
 
-    private fun saveBitmapToMediaStore(
+    private fun applyLookParallel(pixels: IntArray, look: PhotoLook) {
+        val count = pixels.size
+        if (count < 250_000) {
+            PhotoLook.applyLookInPlace(pixels, look, 0, count)
+            return
+        }
+        val chunk = (count + workerCount - 1) / workerCount
+        val latch = CountDownLatch(workerCount)
+        for (w in 0 until workerCount) {
+            val start = w * chunk
+            val end = minOf(start + chunk, count)
+            if (start >= end) {
+                latch.countDown()
+                continue
+            }
+            enhancePool.execute {
+                try {
+                    PhotoLook.applyLookInPlace(pixels, look, start, end)
+                } finally {
+                    latch.countDown()
+                }
+            }
+        }
+        latch.await()
+    }
+
+    fun saveBitmapToMediaStore(
         context: Context,
         bmp: Bitmap,
         folder: SaveFolder,

@@ -38,8 +38,24 @@ data class ProState(
     val wbPreset: WbPreset = WbPreset.AUTO,
     val wbKelvin: Int = 5500,
     val showHistogram: Boolean = false,
+    val showPeaking: Boolean = false,
+    val showZebras: Boolean = false,
     val captureRaw: Boolean = false
 )
+
+data class LiveTelemetry(
+    val iso: Int? = null,
+    val shutterNs: Long? = null,
+    val aperture: Float? = null
+) {
+    fun formatCompact(): String {
+        val parts = mutableListOf<String>()
+        iso?.let { parts.add("ISO $it") }
+        shutterNs?.let { if (it > 0L) parts.add(ProMath.formatShutterNs(it)) }
+        aperture?.let { if (it > 0f) parts.add(String.format(java.util.Locale.US, "f/%.1f", it)) }
+        return parts.joinToString("  ·  ")
+    }
+}
 
 object ProMath {
     /**
@@ -81,6 +97,21 @@ object ProMath {
             val denom = (1_000_000_000.0 / ns).toInt().coerceAtLeast(1)
             "1/${denom}s"
         }
+    }
+
+    fun shutterNsToSliderProgress(shutterNs: Long, minNs: Long, maxNs: Long, maxProgress: Int = 100): Int {
+        val lo = minNs.coerceAtLeast(1L).toDouble()
+        val hi = maxNs.coerceAtLeast(lo.toLong() + 1L).toDouble()
+        val cur = shutterNs.toDouble().coerceIn(lo, hi)
+        val frac = ln(cur / lo) / ln(hi / lo)
+        return (frac * maxProgress).toInt().coerceIn(0, maxProgress)
+    }
+
+    fun sliderProgressToShutterNs(progress: Int, minNs: Long, maxNs: Long, maxProgress: Int = 100): Long {
+        val lo = minNs.coerceAtLeast(1L).toDouble()
+        val hi = maxNs.coerceAtLeast(lo.toLong() + 1L).toDouble()
+        val ratio = progress.coerceIn(0, maxProgress).toDouble() / maxProgress.coerceAtLeast(1).toDouble()
+        return (lo * (hi / lo).pow(ratio)).toLong().coerceIn(lo.toLong(), hi.toLong())
     }
 
     /**

@@ -11,11 +11,21 @@ import com.google.zxing.common.HybridBinarizer
 
 class QrDecoder(
     private val onQrDetected: (String) -> Unit,
-    private val onFrameMetrics: ((meanLuma: Float, histogram: IntArray?) -> Unit)? = null
+    private val onFrameMetrics: ((meanLuma: Float, histogram: IntArray?) -> Unit)? = null,
+    private val onVisionOverlay: ((VisionOverlayData) -> Unit)? = null
 ) : ImageAnalysis.Analyzer {
 
     @Volatile
     var computeHistogram: Boolean = false
+
+    @Volatile
+    var computePeaking: Boolean = false
+
+    @Volatile
+    var computeZebras: Boolean = false
+
+    @Volatile
+    var isFrontCamera: Boolean = false
 
     @Volatile
     var paused: Boolean = false
@@ -39,7 +49,9 @@ class QrDecoder(
 
     override fun analyze(image: ImageProxy) {
         val now = System.currentTimeMillis()
-        if (paused || now - lastScanMs < 300L) {
+        val wantVision = computePeaking || computeZebras
+        val minInterval = if (wantVision) 110L else 300L
+        if (paused || now - lastScanMs < minInterval) {
             image.close()
             return
         }
@@ -48,6 +60,7 @@ class QrDecoder(
         val rowStride: Int
         val w: Int
         val h: Int
+        val rotation: Int
         val remaining: Int
         try {
             val plane = image.planes[0]
@@ -55,6 +68,7 @@ class QrDecoder(
             rowStride = plane.rowStride
             w = image.width
             h = image.height
+            rotation = image.imageInfo.rotationDegrees
             val needed = rowStride * h
             if (yBuffer.size < needed) {
                 yBuffer = ByteArray(needed)
@@ -92,6 +106,21 @@ class QrDecoder(
                 onFrameMetrics.invoke(mean, hist)
             }
 
+            if (wantVision && onVisionOverlay != null && remaining > 0 && w >= 8 && h >= 8) {
+                val overlay = computeVisionMaps(
+                    yBuf = yBuffer,
+                    rowStride = rowStride,
+                    width = w,
+                    height = h,
+                    remaining = remaining,
+                    rotationDegrees = rotation,
+                    mirrorHorizontal = isFrontCamera,
+                    enablePeaking = computePeaking,
+                    enableZebras = computeZebras
+                )
+                onVisionOverlay.invoke(overlay)
+            }
+
             val source = PlanarYUVLuminanceSource(
                 yBuffer, rowStride, h, 0, 0, w, h, false
             )
@@ -109,6 +138,93 @@ class QrDecoder(
     }
 
     companion object {
+        const val ZEBRA_LUMA_THRESHOLD = 246
+        const val PEAKING_GRADIENT_THRESHOLD = 72
+
+        /**
+         * Pure JVM-testable Focus Peaking + Overexposure Zebra detector on a YUV luminance plane.
+         * Downsamples onto a portrait-oriented 40x54 grid (rotated according to [rotationDegrees]).
+         */
+        fun computeVisionMaps(
+            yBuf: ByteArray,
+            rowStride: Int,
+            width: Int,
+            height: Int,
+            remaining: Int,
+            rotationDegrees: Int,
+            mirrorHorizontal: Boolean,
+            enablePeaking: Boolean,
+            enableZebras: Boolean,
+            gridW: Int = 36,
+            gridH: Int = 48
+        ): VisionOverlayData {
+            val cellCount = gridW * gridH
+            val lumaGrid = IntArray(cellCount)
+            val zebraMask = if (enableZebras) ByteArray(cellCount) else null
+
+            for (gy in 0 until gridH) {
+                val vy = (gy + 0.5f) / gridH.toFloat()
+                for (gx in 0 until gridW) {
+                    val vxRaw = (gx + 0.5f) / gridW.toFloat()
+                    val vx = if (mirrorHorizontal) 1f - vxRaw else vxRaw
+                    // Map portrait viewfinder (vx, vy) back into sensor coordinates (sx, sy)
+                    val sxFrac: Float
+                    val syFrac: Float
+                    when ((rotationDegrees % 360 + 360) % 360) {
+                        90 -> {
+                            sxFrac = vy
+                            syFrac = 1f - vx
+                        }
+                        180 -> {
+                            sxFrac = 1f - vx
+                            syFrac = 1f - vy
+                        }
+                        270 -> {
+                            sxFrac = 1f - vy
+                            syFrac = vx
+                        }
+                        else -> {
+                            sxFrac = vx
+                            syFrac = vy
+                        }
+                    }
+                    val px = (sxFrac * width).toInt().coerceIn(0, width - 1)
+                    val py = (syFrac * height).toInt().coerceIn(0, height - 1)
+                    val off = py * rowStride + px
+                    val lum = if (off in 0 until remaining) (yBuf[off].toInt() and 0xFF) else 0
+                    val idx = gy * gridW + gx
+                    lumaGrid[idx] = lum
+                    if (zebraMask != null && lum >= ZEBRA_LUMA_THRESHOLD) {
+                        zebraMask[idx] = 1
+                    }
+                }
+            }
+
+            val peakingMask = if (enablePeaking) {
+                val mask = ByteArray(cellCount)
+                for (gy in 1 until gridH - 1) {
+                    val row = gy * gridW
+                    for (gx in 1 until gridW - 1) {
+                        val c = row + gx
+                        val gxGrad = kotlin.math.abs(lumaGrid[c + 1] - lumaGrid[c - 1])
+                        val gyGrad = kotlin.math.abs(lumaGrid[c + gridW] - lumaGrid[c - gridW])
+                        if (gxGrad + gyGrad >= PEAKING_GRADIENT_THRESHOLD) {
+                            mask[c] = 1
+                        }
+                    }
+                }
+                mask
+            } else {
+                null
+            }
+
+            return VisionOverlayData(
+                gridW = gridW,
+                gridH = gridH,
+                peakingMask = peakingMask,
+                zebraMask = zebraMask
+            )
+        }
         enum class QrType { URL, WIFI, TEL, MAILTO, SMS, GEO, CONTACT, TEXT }
 
         data class QrContact(

@@ -2,9 +2,11 @@ package com.sahl.camera
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.TotalCaptureResult
 import android.location.Location
 import android.net.Uri
 import android.os.Handler
@@ -92,6 +94,10 @@ class CameraEngine(
     var lastMeanLuma: Float = 128f
         private set
     private var histogramEnabled: Boolean = false
+    private var peakingEnabled: Boolean = false
+    private var zebrasEnabled: Boolean = false
+    private var telemetryEnabled: Boolean = false
+    private var lastTelemetryDispatchMs: Long = 0L
     private var currentProState: ProState = ProState()
     var proCapabilities: ProCapabilities = ProCapabilities()
         private set
@@ -157,6 +163,9 @@ class CameraEngine(
     var onProCapabilitiesChanged: ((ProCapabilities) -> Unit)? = null
     var onVideoCapabilitiesChanged: ((supportsStab: Boolean, supports60Fps: Boolean) -> Unit)? = null
     var onHistogramUpdated: ((IntArray) -> Unit)? = null
+    var onVisionOverlayUpdated: ((VisionOverlayData) -> Unit)? = null
+    var onTelemetryUpdated: ((LiveTelemetry) -> Unit)? = null
+    var onSceneLumaUpdated: ((Float) -> Unit)? = null
     var onQrDetected: ((String) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
 
@@ -165,6 +174,29 @@ class CameraEngine(
     fun setHistogramEnabled(enabled: Boolean) {
         histogramEnabled = enabled
         qrDecoder?.computeHistogram = enabled
+    }
+
+    fun setPeakingEnabled(enabled: Boolean) {
+        peakingEnabled = enabled
+        qrDecoder?.computePeaking = enabled
+    }
+
+    fun setZebrasEnabled(enabled: Boolean) {
+        zebrasEnabled = enabled
+        qrDecoder?.computeZebras = enabled
+    }
+
+    fun setTelemetryEnabled(enabled: Boolean) {
+        telemetryEnabled = enabled
+    }
+
+    fun getExposureStepEv(): Float {
+        val exp = camera?.cameraInfo?.exposureState ?: return 0.33f
+        return try {
+            exp.exposureCompensationStep.toFloat()
+        } catch (_: Exception) {
+            0.33f
+        }
     }
 
     fun start(
@@ -342,6 +374,25 @@ class CameraEngine(
 
         if (!usingExtension && !compatSafeCapture) {
             Camera2Interop.Extender(previewBuilder).apply {
+                setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        if (!telemetryEnabled) return
+                        val now = System.currentTimeMillis()
+                        if (now - lastTelemetryDispatchMs < 250L) return
+                        lastTelemetryDispatchMs = now
+                        val iso = result.get(TotalCaptureResult.SENSOR_SENSITIVITY)
+                        val expNs = result.get(TotalCaptureResult.SENSOR_EXPOSURE_TIME)
+                        val aperture = result.get(TotalCaptureResult.LENS_APERTURE)
+                        if (iso != null || expNs != null || aperture != null) {
+                            val telemetry = LiveTelemetry(iso = iso, shutterNs = expNs, aperture = aperture)
+                            mainExecutor.execute { onTelemetryUpdated?.invoke(telemetry) }
+                        }
+                    }
+                })
                 if (supportsFaceDetect) {
                     setCaptureRequestOption(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE)
                 }
@@ -490,12 +541,19 @@ class CameraEngine(
                     onQrDetected = { text -> mainExecutor.execute { onQrDetected?.invoke(text) } },
                     onFrameMetrics = { meanLuma, hist ->
                         lastMeanLuma = meanLuma
-                        if (hist != null) {
-                            mainExecutor.execute { onHistogramUpdated?.invoke(hist) }
+                        mainExecutor.execute {
+                            onSceneLumaUpdated?.invoke(meanLuma)
+                            if (hist != null) onHistogramUpdated?.invoke(hist)
                         }
+                    },
+                    onVisionOverlay = { overlay ->
+                        mainExecutor.execute { onVisionOverlayUpdated?.invoke(overlay) }
                     }
                 ).apply {
                     computeHistogram = histogramEnabled
+                    computePeaking = peakingEnabled
+                    computeZebras = zebrasEnabled
+                    isFrontCamera = lensFacing == CameraSelector.LENS_FACING_FRONT
                 }
                 qrDecoder = decoder
 
@@ -837,6 +895,7 @@ class CameraEngine(
         enhanceHd: Boolean = true,
         stripMetadata: Boolean = false,
         cropToSquare: Boolean = false,
+        photoLook: PhotoLook = PhotoLook.NATURAL,
         onQuickThumbnail: (android.graphics.Bitmap) -> Unit = {},
         onCaptureStarted: () -> Unit = {},
         onCaptureComplete: () -> Unit = {},
@@ -850,6 +909,7 @@ class CameraEngine(
             enhanceHd = enhanceHd,
             stripMetadata = stripMetadata,
             cropToSquare = cropToSquare,
+            photoLook = photoLook,
             attempt = 0,
             captureToken = 0L,
             onQuickThumbnail = onQuickThumbnail,
@@ -860,6 +920,60 @@ class CameraEngine(
         )
     }
 
+    fun captureBytesForScan(
+        mirrorFront: Boolean,
+        onCaptureStarted: () -> Unit = {},
+        onCaptured: (jpegBytes: ByteArray, rotationDegrees: Int, mirrorHorizontal: Boolean) -> Unit,
+        onFailed: (String) -> Unit
+    ): Boolean {
+        val ic = imageCapture ?: run {
+            onFailed("Camera not ready")
+            return false
+        }
+        val token = captureGuard.tryAcquire(CAPTURE_WATCHDOG_TIMEOUT_MS) {
+            handleWatchdogTimeout(onFailed)
+        } ?: return false
+        val mirror = (lensFacing == CameraSelector.LENS_FACING_FRONT) && mirrorFront
+        qrDecoder?.paused = true
+        try {
+            ic.takePicture(
+                captureExecutor,
+                object : ImageCapture.OnImageCapturedCallback() {
+                    override fun onCaptureStarted() { mainExecutor.execute { onCaptureStarted.invoke() } }
+
+                    override fun onCaptureSuccess(image: ImageProxy) {
+                        val (bytes, rot) = try {
+                            HdEnhancer.extractBytesAndClose(image)
+                        } catch (e: Exception) {
+                            if (captureGuard.release(token)) {
+                                qrDecoder?.paused = false
+                                mainExecutor.execute { onFailed(formatCaptureError(e.message, e.cause)) }
+                            }
+                            return
+                        }
+                        val released = captureGuard.release(token)
+                        qrDecoder?.paused = false
+                        if (!released) return
+                        mainExecutor.execute { onCaptured(bytes, rot, mirror) }
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        if (captureGuard.release(token)) {
+                            qrDecoder?.paused = false
+                            mainExecutor.execute { onFailed(formatCaptureError(exception.message, exception.cause)) }
+                        }
+                    }
+                }
+            )
+        } catch (e: Exception) {
+            if (captureGuard.release(token)) {
+                qrDecoder?.paused = false
+                mainExecutor.execute { onFailed(formatCaptureError(e.message, e.cause)) }
+            }
+        }
+        return true
+    }
+
     private fun takePhotoInternal(
         folder: SaveFolder,
         mirrorFront: Boolean,
@@ -867,6 +981,7 @@ class CameraEngine(
         enhanceHd: Boolean,
         stripMetadata: Boolean,
         cropToSquare: Boolean,
+        photoLook: PhotoLook,
         attempt: Int,
         captureToken: Long,
         onQuickThumbnail: (android.graphics.Bitmap) -> Unit,
@@ -899,7 +1014,7 @@ class CameraEngine(
             activeExtensionMode != ExtensionMode.NIGHT
         qrDecoder?.paused = true
 
-        if (effectiveEnhanceHd || cropToSquare) {
+        if (effectiveEnhanceHd || cropToSquare || photoLook != PhotoLook.NATURAL) {
             try {
                 ic.takePicture(
                     captureExecutor,
@@ -952,7 +1067,8 @@ class CameraEngine(
                                             location = effectiveLocation,
                                             stripMetadata = stripMetadata,
                                             cropToSquare = cropToSquare,
-                                            applyEnhancement = effectiveEnhanceHd
+                                            applyEnhancement = effectiveEnhanceHd,
+                                            photoLook = photoLook
                                         )
                                         mainExecutor.execute {
                                             if (uri != null) onSaved(uri) else onFailed("Save failed")
@@ -991,6 +1107,7 @@ class CameraEngine(
                                             enhanceHd = enhanceHd,
                                             stripMetadata = stripMetadata,
                                             cropToSquare = cropToSquare,
+                                            photoLook = photoLook,
                                             attempt = 1,
                                             captureToken = token,
                                             onQuickThumbnail = onQuickThumbnail,
@@ -1092,6 +1209,7 @@ class CameraEngine(
                                         enhanceHd = enhanceHd,
                                         stripMetadata = stripMetadata,
                                         cropToSquare = cropToSquare,
+                                        photoLook = photoLook,
                                         attempt = 1,
                                         captureToken = token,
                                         onQuickThumbnail = onQuickThumbnail,

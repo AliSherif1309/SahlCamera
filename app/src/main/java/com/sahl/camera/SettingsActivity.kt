@@ -180,13 +180,15 @@ class SettingsActivity : ComponentActivity() {
                     GridMode.OFF -> getString(R.string.grid_off)
                     GridMode.THREE_BY_THREE -> getString(R.string.grid_3x3)
                     GridMode.GOLDEN_RATIO -> getString(R.string.grid_golden)
+                    GridMode.DIAGONAL -> getString(R.string.grid_diagonal)
                 },
                 iconRes = R.drawable.ic_grid
             ) { tvVal ->
                 val items = listOf(
                     getString(R.string.grid_off),
                     getString(R.string.grid_3x3),
-                    getString(R.string.grid_golden)
+                    getString(R.string.grid_golden),
+                    getString(R.string.grid_diagonal)
                 )
                 SahlUi.showBottomSheetPicker(
                     c = this,
@@ -195,6 +197,83 @@ class SettingsActivity : ComponentActivity() {
                     selectedIndex = prefs.gridMode.id
                 ) { which ->
                     prefs.gridMode = GridMode.fromId(which)
+                    tvVal.text = items[which]
+                }
+            }
+        )
+        cardCapture.addView(SahlUi.divider(this))
+        cardCapture.addView(
+            SahlUi.toggleRow(
+                c = this,
+                label = getString(R.string.setting_horizon_level),
+                initial = prefs.horizonLevel,
+                iconRes = R.drawable.ic_level
+            ) { prefs.horizonLevel = it }
+        )
+        cardCapture.addView(SahlUi.divider(this))
+        val isAr = SahlUi.isArabic(this)
+        cardCapture.addView(
+            SahlUi.choiceRow(
+                c = this,
+                label = getString(R.string.setting_photo_look),
+                initialValue = prefs.photoLook.label(isAr),
+                iconRes = R.drawable.ic_looks
+            ) { tvVal ->
+                val items = PhotoLook.entries.map { it.label(isAr) }
+                SahlUi.showBottomSheetPicker(
+                    c = this,
+                    title = getString(R.string.setting_photo_look),
+                    items = items,
+                    selectedIndex = prefs.photoLook.id
+                ) { which ->
+                    prefs.photoLook = PhotoLook.fromId(which)
+                    tvVal.text = items[which]
+                }
+            }
+        )
+        cardCapture.addView(SahlUi.divider(this))
+        cardCapture.addView(
+            SahlUi.choiceRow(
+                c = this,
+                label = getString(R.string.setting_doc_finish),
+                initialValue = prefs.documentFinish.label(isAr),
+                iconRes = R.drawable.ic_aspect
+            ) { tvVal ->
+                val items = DocumentFinish.entries.map { it.label(isAr) }
+                SahlUi.showBottomSheetPicker(
+                    c = this,
+                    title = getString(R.string.setting_doc_finish),
+                    items = items,
+                    selectedIndex = prefs.documentFinish.id
+                ) { which ->
+                    prefs.documentFinish = DocumentFinish.fromId(which)
+                    tvVal.text = items[which]
+                }
+            }
+        )
+        cardCapture.addView(SahlUi.divider(this))
+        cardCapture.addView(
+            SahlUi.choiceRow(
+                c = this,
+                label = getString(R.string.setting_volume_key),
+                initialValue = when (prefs.volumeKeyAction) {
+                    VolumeKeyAction.SHUTTER -> getString(R.string.volume_action_shutter)
+                    VolumeKeyAction.ZOOM -> getString(R.string.volume_action_zoom)
+                    VolumeKeyAction.OFF -> getString(R.string.volume_action_off)
+                }
+            ) { tvVal ->
+                val items = listOf(
+                    getString(R.string.volume_action_shutter),
+                    getString(R.string.volume_action_zoom),
+                    getString(R.string.volume_action_off)
+                )
+                SahlUi.showBottomSheetPicker(
+                    c = this,
+                    title = getString(R.string.setting_volume_key),
+                    items = items,
+                    selectedIndex = prefs.volumeKeyAction.id
+                ) { which ->
+                    prefs.volumeKeyAction = VolumeKeyAction.fromId(which)
                     tvVal.text = items[which]
                 }
             }

@@ -9,18 +9,23 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.PorterDuff
+import android.graphics.RenderEffect
 import android.graphics.drawable.GradientDrawable
 import android.location.Location
 import android.location.LocationManager
 import android.net.Uri
 import android.net.wifi.WifiNetworkSuggestion
+import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.CountDownTimer
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.StatFs
 import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
@@ -112,26 +117,44 @@ class MainActivity : ComponentActivity() {
     private var lastTopSafeInset = 0
     private lateinit var btnFlash: HudPill
     private lateinit var btnTorch: HudPill
-    private lateinit var btnAspect: HudPill
     private lateinit var btnQuality: HudPill
-    private lateinit var btnTimer: HudPill
-    private lateinit var btnPro: HudPill
-    private lateinit var btnCleanExif: HudPill
+    private lateinit var btnLooks: HudPill
+    private lateinit var btnVideoRes: HudPill
     private lateinit var btnStab: HudPill
     private lateinit var btnFps: HudPill
-    private lateinit var btnQrHistory: HudPill
+    private lateinit var btnQuickDrawer: HudPill
     private lateinit var btnSettings: HudPill
+    private lateinit var quickDrawerContainer: FrameLayout
+    private var isQuickDrawerOpen = false
+
     private lateinit var qrBanner: LinearLayout
     private lateinit var qrBannerText: TextView
     private lateinit var aeAfLockPill: LinearLayout
     private lateinit var focusHintPill: TextView
+    private lateinit var lowLightPill: TextView
+    private lateinit var telemetryPill: TextView
+    private lateinit var docHintPill: TextView
     private var lastQrText: String? = null
+    private var lowLightFrameStreak = 0
+    private var lowLightDismissed = false
     private val hideQrRunnable = Runnable { if (::qrBanner.isInitialized) qrBanner.visibility = View.GONE }
     private val hideFocusHintRunnable = Runnable { if (::focusHintPill.isInitialized) focusHintPill.visibility = View.GONE }
 
     private lateinit var screenFlashOverlay: View
     private var savedScreenBrightness: Float? = null
     private lateinit var histogramView: HistogramView
+    private lateinit var looksBarScroll: HorizontalScrollView
+    private lateinit var looksBarRow: LinearLayout
+    private var isLooksBarOpen = false
+    private lateinit var intervalBar: LinearLayout
+    private lateinit var btnIntervalSec: TextView
+    private lateinit var btnIntervalCount: TextView
+    private lateinit var intervalBadge: TextView
+    private var intervalRunning = false
+    private var intervalShotsTaken = 0
+    private var intervalSecondsLeft = 0
+    private var intervalTickRunnable: Runnable? = null
+
     private lateinit var proPanel: LinearLayout
     private lateinit var proControlRow: LinearLayout
     private lateinit var proSliderRow: LinearLayout
@@ -144,18 +167,20 @@ class MainActivity : ComponentActivity() {
     private lateinit var timerCountdownText: TextView
     private lateinit var recordingBadgeContainer: LinearLayout
     private lateinit var recordingBadge: TextView
+    private lateinit var storageBadge: TextView
     private lateinit var micMeterView: MicMeterView
     private lateinit var burstBadge: TextView
     private lateinit var exposureContainer: LinearLayout
     private lateinit var exposureSeek: SeekBar
+    private lateinit var exposureValueText: TextView
 
-    private data class ZoomPreset(val label: String, val ratio: Float)
-    private lateinit var zoomBar: LinearLayout
-    private var zoomPresets: List<ZoomPreset> = emptyList()
-    private val zoomPillViews = mutableListOf<TextView>()
+    private lateinit var zoomRuler: ZoomRulerView
+    private lateinit var horizonController: HorizonLevelController
 
+    private lateinit var tabScan: TextView
     private lateinit var tabPhoto: TextView
     private lateinit var tabVideo: TextView
+    private lateinit var tabInterval: TextView
     private lateinit var btnThumbnail: ImageView
     private lateinit var btnShutter: View
     private lateinit var shutterInner: View
@@ -171,7 +196,12 @@ class MainActivity : ComponentActivity() {
     private var burstRunnable: Runnable? = null
     private var burstStopRunnable: Runnable? = null
 
-    private var isVideoMode = false
+    private var currentMode: CameraMode = CameraMode.PHOTO
+    private var isVideoMode: Boolean
+        get() = currentMode == CameraMode.VIDEO
+        set(value) {
+            currentMode = if (value) CameraMode.VIDEO else CameraMode.PHOTO
+        }
     private var isRecording = false
     private var isPaused = false
     private var isActivityResumed = false
@@ -228,13 +258,25 @@ class MainActivity : ComponentActivity() {
         @Suppress("DEPRECATION")
         externalOutputUri = intent?.getParcelableExtra(MediaStore.EXTRA_OUTPUT)
 
+        horizonController = HorizonLevelController(
+            context = this,
+            onReading = { reading ->
+                if (::overlayView.isInitialized) overlayView.updateLevel(reading)
+            },
+            onSnappedLevel = {
+                if (::overlayView.isInitialized && (prefs.horizonLevel || currentMode == CameraMode.SCAN)) {
+                    overlayView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                }
+            }
+        )
+
         buildUi()
 
         cameraEngine = CameraEngine(this, this, previewView).apply {
             onZoomRangeChanged = { minZ, maxZ, curZ ->
                 minZoom = minZ
                 maxZoom = maxZ
-                rebuildZoomPills(minZ, maxZ, curZ)
+                if (::zoomRuler.isInitialized) zoomRuler.setZoomRange(minZ, maxZ, curZ)
             }
             onExposureRangeChanged = { minI, maxI, curI ->
                 exposureMin = minI
@@ -243,6 +285,7 @@ class MainActivity : ComponentActivity() {
                 if (span > 0) {
                     exposureSeek.max = span
                     exposureSeek.progress = (curI - minI).coerceIn(0, span)
+                    updateExposureLabel(curI)
                     exposureContainer.visibility = View.VISIBLE
                 } else {
                     exposureContainer.visibility = View.GONE
@@ -252,6 +295,7 @@ class MainActivity : ComponentActivity() {
                 val span = (exposureMax - exposureMin).coerceAtLeast(0)
                 if (span > 0) {
                     exposureSeek.progress = (curI - exposureMin).coerceIn(0, span)
+                    updateExposureLabel(curI)
                 }
             }
             onAeAfLockChanged = { locked ->
@@ -293,9 +337,32 @@ class MainActivity : ComponentActivity() {
             onHistogramUpdated = { bins ->
                 if (::histogramView.isInitialized) histogramView.updateBins(bins)
             }
+            onVisionOverlayUpdated = { overlay ->
+                if (::overlayView.isInitialized) {
+                    if (proState.enabled && (proState.showPeaking || proState.showZebras)) {
+                        overlayView.updateVisionOverlay(overlay)
+                    } else {
+                        overlayView.clearVisionOverlay()
+                    }
+                }
+            }
+            onTelemetryUpdated = { telemetry ->
+                if (::telemetryPill.isInitialized && proState.enabled && !isVideoMode) {
+                    val txt = telemetry.formatCompact()
+                    if (txt.isNotBlank()) {
+                        telemetryPill.text = txt
+                        telemetryPill.visibility = View.VISIBLE
+                    }
+                }
+            }
+            onSceneLumaUpdated = { meanLuma ->
+                updateLowLightNudge(meanLuma)
+            }
             onQrDetected = { text ->
-                qrHistory.add(QrDecoder.parse(text))
-                showQrBanner(text)
+                if (currentMode != CameraMode.SCAN) {
+                    qrHistory.add(QrDecoder.parse(text))
+                    showQrBanner(text)
+                }
             }
             onError = { msg ->
                 if (!isFinishing && !isDestroyed) {
@@ -353,7 +420,12 @@ class MainActivity : ComponentActivity() {
         updateKeepScreenOn(shouldKeepScreenOn(isForeground = true, isRecording = isActivelyRecording()))
         orientationListener.enable()
         overlayView.gridMode = prefs.gridMode
+        overlayView.showHorizonLevel = prefs.horizonLevel
+        overlayView.showDocumentGuide = currentMode == CameraMode.SCAN
+        syncHorizonSensor()
+        applyLiveLookPreview()
         refreshTopBarLabels()
+        if (isQuickDrawerOpen) renderQuickDrawer()
         if (hasCameraPermission()) {
             if (!isActivelyRecording() && ::cameraEngine.isInitialized && (
                     lastBoundPhotoMode != null && (
@@ -373,8 +445,10 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         isActivityResumed = false
         cancelPhotoCaptureUi()
+        stopIntervalCapture(showToast = false)
         stopBurstCapture(showReview = false)
         orientationListener.disable()
+        if (::horizonController.isInitialized) horizonController.stop()
         if (!isActivelyRecording()) {
             updateKeepScreenOn(false)
         }
@@ -383,6 +457,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         isActivityResumed = false
+        stopIntervalCapture(showToast = false)
         burstRunnable?.let { mainHandler.removeCallbacks(it) }
         burstRunnable = null
         burstStopRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -391,6 +466,7 @@ class MainActivity : ComponentActivity() {
         currentBurstSession?.requestCleanup()
         currentBurstSession = null
         cancelPhotoCaptureUi()
+        if (::horizonController.isInitialized) horizonController.stop()
         shutterAudio.release()
         cameraEngine.release()
         isRecording = false
@@ -573,9 +649,9 @@ class MainActivity : ComponentActivity() {
             FrameLayout.LayoutParams(-1, initialFourByThreeH, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
         )
 
-        // Viewfinder using SurfaceView (PERFORMANCE) + FIT_CENTER so preview matches saved photo 1:1
+        // Viewfinder using TextureView (COMPATIBLE) so GPU RenderEffect / ColorMatrix film looks preview live at 60fps
         previewView = PreviewView(this).apply {
-            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
             scaleType = PreviewView.ScaleType.FIT_CENTER
             keepScreenOn = true
         }
@@ -583,25 +659,32 @@ class MainActivity : ComponentActivity() {
 
         overlayView = GridOverlayView(this).apply {
             gridMode = prefs.gridMode
+            showHorizonLevel = prefs.horizonLevel
+            showDocumentGuide = currentMode == CameraMode.SCAN
         }
         viewfinderFrame.addView(overlayView, FrameLayout.LayoutParams(-1, -1))
 
         focusRingView = FocusRingView(this)
         viewfinderFrame.addView(focusRingView, FrameLayout.LayoutParams(-1, -1))
 
-        // Pinch-to-zoom + Tap-to-focus + Long-press AE/AF lock + Double-tap flip
+        // Pinch-to-zoom + Tap-to-focus + Long-press AE/AF lock + Double-tap flip + Swipe modes/drawer
         val scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 val next = (cameraEngine.getCurrentZoom() * detector.scaleFactor).coerceIn(minZoom, maxZoom)
                 cameraEngine.setZoomRatio(next)
-                updateZoomPills(next)
+                zoomRuler.updateCurrentZoom(next)
                 return true
             }
         })
+        val swipeThresholdPx = 56f * dp
         val gestureDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (isQuickDrawerOpen) {
+                    toggleQuickDrawer(false)
+                    return true
+                }
                 if (cameraEngine.isManualFocusActive()) {
-                    showFocusHint("Manual focus active")
+                    showFocusHint(getString(R.string.manual_focus_hint))
                     return true
                 }
                 focusRingView.showSearching(e.x, e.y)
@@ -614,9 +697,9 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onLongPress(e: MotionEvent) {
-                if (scaleDetector.isInProgress) return
+                if (scaleDetector.isInProgress || isQuickDrawerOpen) return
                 if (cameraEngine.isManualFocusActive()) {
-                    showFocusHint("Manual focus active")
+                    showFocusHint(getString(R.string.manual_focus_hint))
                     return
                 }
                 previewView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
@@ -629,7 +712,8 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
-                if (!isRecording) {
+                if (!isRecording && !intervalRunning) {
+                    toggleQuickDrawer(false)
                     cancelPhotoCaptureUi()
                     cameraEngine.flipCamera(
                         prefs.photoMode,
@@ -643,6 +727,48 @@ class MainActivity : ComponentActivity() {
                 }
                 return true
             }
+
+            override fun onFling(
+                e1: MotionEvent?,
+                e2: MotionEvent,
+                velocityX: Float,
+                velocityY: Float
+            ): Boolean {
+                if (e1 == null || scaleDetector.isInProgress) return false
+                val dx = e2.x - e1.x
+                val dy = e2.y - e1.y
+                // Vertical swipe down opens Quick Controls drawer; swipe up closes it
+                if (abs(dy) > abs(dx) * 1.35f && abs(dy) > swipeThresholdPx && abs(velocityY) > 280f) {
+                    if (dy > 0f && !isRecording && !intervalRunning) {
+                        toggleQuickDrawer(true)
+                        return true
+                    } else if (dy < 0f && isQuickDrawerOpen) {
+                        toggleQuickDrawer(false)
+                        return true
+                    }
+                }
+                // Horizontal swipe switches camera modes (Scan <-> Photo <-> Video <-> Interval)
+                if (
+                    abs(dx) > abs(dy) * 1.35f &&
+                    abs(dx) > swipeThresholdPx &&
+                    abs(velocityX) > 320f &&
+                    !isRecording &&
+                    !intervalRunning &&
+                    !isExternalImageIntent &&
+                    !isExternalVideoIntent
+                ) {
+                    val isRtl = root.layoutDirection == View.LAYOUT_DIRECTION_RTL
+                    val delta = if (dx < 0f) (if (isRtl) -1 else 1) else (if (isRtl) 1 else -1)
+                    val modes = CameraMode.entries
+                    val nextIdx = (modes.indexOf(currentMode) + delta).coerceIn(0, modes.lastIndex)
+                    if (modes[nextIdx] != currentMode) {
+                        previewView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        switchMode(modes[nextIdx])
+                        return true
+                    }
+                }
+                return false
+            }
         })
         previewView.setOnTouchListener { _, event ->
             scaleDetector.onTouchEvent(event)
@@ -650,7 +776,7 @@ class MainActivity : ComponentActivity() {
             true
         }
 
-        // Top Bar (horizontally scrollable if needed on narrow screens)
+        // Clean, Decluttered Flagship Top Bar (fits effortlessly on any phone width)
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -675,65 +801,35 @@ class MainActivity : ComponentActivity() {
             cameraEngine.toggleTorch()
             refreshTopBarLabels()
         }
-        btnAspect = hudPill(
-            iconRes = R.drawable.ic_aspect,
-            initialText = prefs.aspectRatio.label,
-            contentDesc = SahlUi.tr(this, "Aspect ratio", "نسبة الأبعاد")
-        ) {
-            if (!isVideoMode && !isRecording) {
-                prefs.aspectRatio = PhotoAspectRatio.fromId((prefs.aspectRatio.id + 1) % PhotoAspectRatio.entries.size)
-                refreshModeTabs()
-                refreshTopBarLabels()
-                rebindCamera()
-            }
-        }
         btnQuality = hudPill(
             initialText = getString(R.string.mode_quality),
             contentDesc = getString(R.string.setting_capture_mode)
         ) {
-            if (!isVideoMode) {
+            if (currentMode == CameraMode.SCAN) {
+                prefs.documentFinish = DocumentFinish.fromId((prefs.documentFinish.id + 1) % DocumentFinish.entries.size)
+                refreshTopBarLabels()
+            } else if (!isVideoMode) {
                 cyclePhotoMode()
             }
         }
-        btnTimer = hudPill(
-            iconRes = R.drawable.ic_timer,
-            initialText = getString(R.string.timer_off),
-            contentDesc = SahlUi.tr(this, "Timer", "المؤقت")
+        btnLooks = hudPill(
+            iconRes = R.drawable.ic_looks,
+            initialText = prefs.photoLook.label(SahlUi.isArabic(this)),
+            contentDesc = getString(R.string.quick_looks)
         ) {
-            if (!isVideoMode) {
-                prefs.timerSeconds = when (prefs.timerSeconds) {
-                    0 -> 3
-                    3 -> 10
-                    else -> 0
-                }
-                refreshTopBarLabels()
+            if (currentMode == CameraMode.PHOTO) {
+                toggleLooksBar(!isLooksBarOpen)
             }
         }
-        btnPro = hudPill(
-            iconRes = R.drawable.ic_pro,
-            initialText = getString(R.string.pro_mode),
-            contentDesc = getString(R.string.pro_mode)
+        btnVideoRes = hudPill(
+            initialText = "1080p",
+            contentDesc = getString(R.string.setting_video_quality)
         ) {
-            if (!isVideoMode && proCaps.hasAnyManual) {
-                proState = proState.copy(enabled = !proState.enabled)
-                proPanel.visibility = if (proState.enabled) View.VISIBLE else View.GONE
-                cameraEngine.applyProState(proState)
-                cameraEngine.setHistogramEnabled(proState.enabled && proState.showHistogram)
-                histogramView.visibility = if (proState.enabled && proState.showHistogram) View.VISIBLE else View.GONE
+            if (isVideoMode && !isRecording) {
+                prefs.videoResolution = VideoResolution.fromId((prefs.videoResolution.id + 1) % VideoResolution.entries.size)
                 refreshTopBarLabels()
+                rebindCamera()
             }
-        }
-        btnCleanExif = hudPill(
-            iconRes = R.drawable.ic_shield_exif,
-            contentDesc = getString(R.string.setting_strip_metadata)
-        ) {
-            prefs.stripMetadata = !prefs.stripMetadata
-            refreshTopBarLabels()
-            Toast.makeText(
-                this,
-                if (prefs.stripMetadata) getString(R.string.clean_exif_on) else getString(R.string.setting_strip_metadata),
-                Toast.LENGTH_SHORT
-            ).show()
         }
         btnStab = hudPill(
             initialText = "EIS",
@@ -755,11 +851,11 @@ class MainActivity : ComponentActivity() {
                 rebindCamera()
             }
         }
-        btnQrHistory = hudPill(
-            iconRes = R.drawable.ic_history,
-            contentDesc = getString(R.string.qr_history)
+        btnQuickDrawer = hudPill(
+            iconRes = R.drawable.ic_tune,
+            contentDesc = getString(R.string.quick_controls)
         ) {
-            showQrHistoryDialog()
+            if (!isRecording) toggleQuickDrawer(!isQuickDrawerOpen)
         }
         val spacer = View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
         btnSettings = hudPill(
@@ -771,16 +867,14 @@ class MainActivity : ComponentActivity() {
         }
 
         topBar.addView(btnFlash.container)
+        topBar.addView(btnVideoRes.container)
         topBar.addView(btnTorch.container)
-        topBar.addView(btnAspect.container)
         topBar.addView(btnQuality.container)
-        topBar.addView(btnTimer.container)
-        topBar.addView(btnPro.container)
-        topBar.addView(btnCleanExif.container)
+        topBar.addView(btnLooks.container)
         topBar.addView(btnStab.container)
         topBar.addView(btnFps.container)
-        topBar.addView(btnQrHistory.container)
         topBar.addView(spacer)
+        topBar.addView(btnQuickDrawer.container)
         topBar.addView(btnSettings.container)
 
         topScroll = HorizontalScrollView(this).apply {
@@ -789,6 +883,11 @@ class MainActivity : ComponentActivity() {
             isClickable = true
             setBackgroundColor(SOLID_BAR_COLOR)
             addView(topBar, FrameLayout.LayoutParams(-2, -2))
+        }
+
+        quickDrawerContainer = FrameLayout(this).apply {
+            visibility = View.GONE
+            setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), 0)
         }
 
         qrBannerText = TextView(this).apply {
@@ -858,7 +957,7 @@ class MainActivity : ComponentActivity() {
                 }
             )
             addView(TextView(this@MainActivity).apply {
-                text = "AE/AF LOCK"
+                text = getString(R.string.ae_af_lock_label)
                 textSize = 11.5f
                 setTextColor(gold)
                 SahlUi.applyFont(this, bold = true)
@@ -894,6 +993,86 @@ class MainActivity : ComponentActivity() {
             }
         )
 
+        // Smart Low-Light Night Nudge Pill (1-tap switch to Night when dark)
+        lowLightPill = TextView(this).apply {
+            text = getString(R.string.low_light_night_nudge)
+            textSize = 12f
+            setTextColor(gold)
+            SahlUi.applyFont(this, bold = true)
+            setPadding((14 * dp).toInt(), (6 * dp).toInt(), (14 * dp).toInt(), (6 * dp).toInt())
+            background = SahlUi.rippleDrawable(
+                c = this@MainActivity,
+                fillColor = hudEmerald,
+                radiusDp = 16f,
+                strokeColor = gold,
+                strokeWidthDp = 1.25f
+            )
+            visibility = View.GONE
+            setOnClickListener {
+                lowLightDismissed = true
+                visibility = View.GONE
+                if (cameraEngine.isNightSupported && !isVideoMode) {
+                    prefs.photoMode = PhotoQualityMode.NIGHT
+                    rebindCamera()
+                    refreshTopBarLabels()
+                }
+            }
+        }
+        root.addView(
+            lowLightPill,
+            FrameLayout.LayoutParams(-2, -2).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                topMargin = (12 * dp).toInt()
+            }
+        )
+
+        // Live Pro Exposure Telemetry Pill (ISO · Shutter · Aperture)
+        telemetryPill = TextView(this).apply {
+            textSize = 11f
+            setTextColor(gold)
+            SahlUi.applyFont(this, bold = true)
+            setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
+            background = SahlUi.roundedDrawable(hudPanel, 12 * dp, hudBorder, (1 * dp).toInt().coerceAtLeast(1))
+            visibility = View.GONE
+        }
+        root.addView(
+            telemetryPill,
+            FrameLayout.LayoutParams(-2, -2).apply {
+                gravity = Gravity.TOP or Gravity.START
+                topMargin = (12 * dp).toInt()
+                marginStart = (12 * dp).toInt()
+            }
+        )
+
+        // Document Scanner Guidance Pill
+        docHintPill = TextView(this).apply {
+            text = getString(R.string.doc_hint)
+            textSize = 12f
+            setTextColor(gold)
+            SahlUi.applyFont(this, bold = true)
+            setPadding((14 * dp).toInt(), (6 * dp).toInt(), (14 * dp).toInt(), (6 * dp).toInt())
+            background = SahlUi.roundedDrawable(hudPanel, 16 * dp, gold, (1 * dp).toInt().coerceAtLeast(1))
+            visibility = View.GONE
+        }
+        root.addView(
+            docHintPill,
+            FrameLayout.LayoutParams(-2, -2).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                topMargin = (12 * dp).toInt()
+            }
+        )
+
+        // Intervalometer Progress Badge
+        intervalBadge = TextView(this).apply {
+            visibility = View.GONE
+            textSize = 13.5f
+            setTextColor(gold)
+            SahlUi.applyFont(this, bold = true)
+            background = SahlUi.roundedDrawable(hudEmerald, 14 * dp, gold, (1.25f * dp).toInt().coerceAtLeast(1))
+            setPadding((14 * dp).toInt(), (6 * dp).toInt(), (14 * dp).toInt(), (6 * dp).toInt())
+        }
+        root.addView(intervalBadge, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+
         // Histogram overlay (top-end of viewfinder)
         histogramView = HistogramView(this).apply { visibility = View.GONE }
         root.addView(
@@ -905,10 +1084,11 @@ class MainActivity : ComponentActivity() {
             }
         )
 
-        // Permanent top bar overlay pinned to Gravity.TOP
+        // Permanent top bar overlay pinned to Gravity.TOP + expandable Quick Controls Drawer right below it
         root.addView(topScroll, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        root.addView(quickDrawerContainer, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
-        // Recording Timer Badge + Live Mic Level Meter (topMargin set dynamically via WindowInsets)
+        // Recording Timer Badge + Live Mic Level Meter + Free Storage Badge
         recordingBadgeContainer = LinearLayout(this).apply {
             visibility = View.GONE
             orientation = LinearLayout.HORIZONTAL
@@ -922,10 +1102,17 @@ class MainActivity : ComponentActivity() {
             SahlUi.applyFont(this, bold = true)
         }
         micMeterView = MicMeterView(this)
+        storageBadge = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.argb(230, 255, 255, 255))
+            SahlUi.applyFont(this)
+            setPadding((8 * dp).toInt(), 0, 0, 0)
+        }
         recordingBadgeContainer.addView(recordingBadge)
         recordingBadgeContainer.addView(micMeterView, LinearLayout.LayoutParams((28 * dp).toInt(), (14 * dp).toInt()).apply {
             marginStart = (8 * dp).toInt()
         })
+        recordingBadgeContainer.addView(storageBadge)
         root.addView(recordingBadgeContainer, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
 
         // Burst Count Badge (topMargin set dynamically via WindowInsets)
@@ -967,21 +1154,31 @@ class MainActivity : ComponentActivity() {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = SahlUi.dp(this@MainActivity, 4f)
         }
         exposureSeek = SeekBar(this).apply {
-            layoutParams = LinearLayout.LayoutParams((142 * dp).toInt(), -2)
+            layoutParams = LinearLayout.LayoutParams((132 * dp).toInt(), -2)
             SahlUi.styleSeekBar(this, goldAccent = true)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    val evIdx = exposureMin + progress
+                    updateExposureLabel(evIdx)
                     if (fromUser) {
                         cameraEngine.userAdjustedExposure = true
-                        cameraEngine.setExposureIndex(exposureMin + progress)
+                        cameraEngine.setExposureIndex(evIdx)
                     }
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
+        exposureValueText = TextView(this).apply {
+            text = "0.0"
+            textSize = 11f
+            setTextColor(gold)
+            SahlUi.applyFont(this, bold = true)
+            setPadding((4 * dp).toInt(), 0, 0, 0)
+        }
         exposureContainer.addView(sunIcon)
         exposureContainer.addView(exposureSeek)
+        exposureContainer.addView(exposureValueText)
 
         // Bottom Controls Container / Dock (always pinned at bottom; nav bar inset applied dynamically)
         val bottomBasePadH = (16 * dp).toInt()
@@ -996,13 +1193,68 @@ class MainActivity : ComponentActivity() {
             setPadding(bottomBasePadH, bottomBasePadTop, bottomBasePadH, bottomBasePadBot)
         }
 
-        // Zoom Pills (built dynamically from cameraInfo.zoomState)
-        zoomBar = LinearLayout(this).apply {
+        // Tactile Zoom Bar + Continuous Logarithmic Zoom Ruler
+        zoomRuler = ZoomRulerView(this).apply {
+            setZoomRange(minZoom, maxZoom, 1f)
+            onZoomSelected = { ratio ->
+                cameraEngine.setZoomRatio(ratio)
+            }
+        }
+
+        // Film Looks Live Strip (collapsible)
+        looksBarRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((8 * dp).toInt(), (5 * dp).toInt(), (8 * dp).toInt(), (5 * dp).toInt())
+        }
+        looksBarScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            background = SahlUi.roundedDrawable(hudPanel, 18 * dp, hudBorder, (1 * dp).toInt().coerceAtLeast(1))
+            addView(looksBarRow)
+        }
+        rebuildLooksBar()
+
+        // Intervalometer Quick Config Strip (shown in Interval mode)
+        intervalBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            isClickable = true
+            visibility = View.GONE
+            background = SahlUi.roundedDrawable(hudPanel, 18 * dp, gold, (1 * dp).toInt().coerceAtLeast(1))
+            setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
         }
-        rebuildZoomPills(minZoom, maxZoom, 1f)
+        btnIntervalSec = TextView(this).apply {
+            textSize = 12f
+            setTextColor(gold)
+            SahlUi.applyFont(this, bold = true)
+            setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+            background = SahlUi.rippleDrawable(this@MainActivity, hudEmerald, 12f, gold, 1f)
+            setOnClickListener {
+                if (intervalRunning) return@setOnClickListener
+                val opts = listOf(2, 3, 5, 10, 30)
+                val next = opts[(opts.indexOf(prefs.intervalSeconds).coerceAtLeast(0) + 1) % opts.size]
+                prefs.intervalSeconds = next
+                refreshIntervalBar()
+            }
+        }
+        btnIntervalCount = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            SahlUi.applyFont(this, bold = true)
+            setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+            background = SahlUi.rippleDrawable(this@MainActivity, hudScrim, 12f, hudBorder, 0.75f)
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginStart = (8 * dp).toInt() }
+            setOnClickListener {
+                if (intervalRunning) return@setOnClickListener
+                val opts = listOf(5, 10, 25, 0)
+                val next = opts[(opts.indexOf(prefs.intervalCount).coerceAtLeast(0) + 1) % opts.size]
+                prefs.intervalCount = next
+                refreshIntervalBar()
+            }
+        }
+        intervalBar.addView(btnIntervalSec)
+        intervalBar.addView(btnIntervalCount)
+        refreshIntervalBar()
 
         // Pro Manual Control Strip (collapsible)
         proPanel = LinearLayout(this).apply {
@@ -1034,7 +1286,10 @@ class MainActivity : ComponentActivity() {
         }
         proSliderRow.addView(proSliderLabel)
         proSliderRow.addView(proSlider)
-        proPanel.addView(proControlRow)
+        proPanel.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(proControlRow)
+        })
         proPanel.addView(proSliderRow)
 
         viewfinderControls = LinearLayout(this).apply {
@@ -1042,62 +1297,41 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.CENTER_HORIZONTAL
         }
         viewfinderControls.addView(proPanel, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = (6 * dp).toInt() })
-        viewfinderControls.addView(exposureContainer, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = (6 * dp).toInt() })
-        viewfinderControls.addView(zoomBar)
+        viewfinderControls.addView(looksBarScroll, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = (6 * dp).toInt() })
+        viewfinderControls.addView(intervalBar, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = (6 * dp).toInt() })
+        viewfinderControls.addView(exposureContainer, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = (4 * dp).toInt() })
+        viewfinderControls.addView(zoomRuler)
 
-        // Photo / Video Mode Tabs
+        // 4-Mode Flagship Mode Carousel: Scan | Photo | Video | Interval
         val modeTabs = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(0, (2 * dp).toInt(), 0, (14 * dp).toInt())
+            setPadding(0, (2 * dp).toInt(), 0, (12 * dp).toInt())
         }
-        fun modeTab(label: String, video: Boolean): TextView = TextView(this).apply {
+        fun modeTab(label: String, targetMode: CameraMode): TextView = TextView(this).apply {
             text = label
-            textSize = 14f
+            textSize = 13.5f
             SahlUi.applyFont(this, bold = true)
-            setPadding((18 * dp).toInt(), (6 * dp).toInt(), (18 * dp).toInt(), (6 * dp).toInt())
+            setPadding((14 * dp).toInt(), (6 * dp).toInt(), (14 * dp).toInt(), (6 * dp).toInt())
             layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
-                marginStart = (4 * dp).toInt()
-                marginEnd = (4 * dp).toInt()
+                marginStart = (3 * dp).toInt()
+                marginEnd = (3 * dp).toInt()
             }
             setOnClickListener {
-                if (isRecording || isVideoMode == video) return@setOnClickListener
-                if (video && !hasAudioPermission()) {
-                    requestNeededPermissions()
-                }
-                cancelPhotoCaptureUi()
-                isVideoMode = video
-                if (isVideoMode) {
-                    restoreScreenFlash()
-                    focusRingView.hide()
-                    if (proState.enabled) {
-                        proState = proState.copy(enabled = false)
-                        proPanel.visibility = View.GONE
-                        histogramView.visibility = View.GONE
-                        cameraEngine.setHistogramEnabled(false)
-                        cameraEngine.applyProState(proState)
-                    }
-                }
-                recordBoundSettings()
-                cameraEngine.start(
-                    photoMode = prefs.photoMode,
-                    videoResolution = prefs.videoResolution,
-                    flashMode = prefs.flashMode,
-                    videoMode = isVideoMode,
-                    aspectRatio = prefs.aspectRatio,
-                    videoStabilization = prefs.videoStabilization,
-                    videoFps60 = prefs.videoFps60
-                ) {
-                    refreshTopBarLabels()
-                }
-                refreshModeTabs()
+                if (isRecording || intervalRunning || currentMode == targetMode) return@setOnClickListener
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                switchMode(targetMode)
             }
         }
-        tabPhoto = modeTab(getString(R.string.photo), false)
-        tabVideo = modeTab(getString(R.string.video), true)
+        tabScan = modeTab(getString(R.string.mode_scan), CameraMode.SCAN)
+        tabPhoto = modeTab(getString(R.string.photo), CameraMode.PHOTO)
+        tabVideo = modeTab(getString(R.string.video), CameraMode.VIDEO)
+        tabInterval = modeTab(getString(R.string.mode_interval), CameraMode.INTERVAL)
         if (!isExternalImageIntent && !isExternalVideoIntent) {
+            modeTabs.addView(tabScan)
             modeTabs.addView(tabPhoto)
             modeTabs.addView(tabVideo)
+            modeTabs.addView(tabInterval)
             bottomContainer.addView(modeTabs)
         }
 
@@ -1144,7 +1378,7 @@ class MainActivity : ComponentActivity() {
         btnShutter = shutterOuter
         btnShutter.setOnClickListener { onShutterPressed() }
         btnShutter.setOnLongClickListener {
-            if (!photoCaptureInFlight && countDownTimer == null && !isVideoMode && !isExternalImageIntent && !isExternalVideoIntent && hasCameraPermission() && !proState.captureRaw) {
+            if (!photoCaptureInFlight && countDownTimer == null && currentMode == CameraMode.PHOTO && !isExternalImageIntent && !isExternalVideoIntent && hasCameraPermission() && !proState.captureRaw) {
                 startBurstCapture()
                 true
             } else {
@@ -1308,8 +1542,332 @@ class MainActivity : ComponentActivity() {
 
         setContentView(root)
         ViewCompat.requestApplyInsets(root)
+        applyLiveLookPreview()
         refreshTopBarLabels()
         refreshModeTabs()
+    }
+
+    private fun switchMode(targetMode: CameraMode) {
+        if (isRecording || intervalRunning || currentMode == targetMode) return
+        toggleQuickDrawer(false)
+        toggleLooksBar(false)
+        val wasVideo = isVideoMode
+        val enteringVideo = targetMode == CameraMode.VIDEO
+        if (enteringVideo && !hasAudioPermission() && !prefs.muteVideoAudio) {
+            requestNeededPermissions()
+        }
+        cancelPhotoCaptureUi()
+        currentMode = targetMode
+        lowLightFrameStreak = 0
+        lowLightDismissed = false
+        if (::lowLightPill.isInitialized) lowLightPill.visibility = View.GONE
+        if (enteringVideo || targetMode == CameraMode.SCAN) {
+            restoreScreenFlash()
+            focusRingView.hide()
+            if (proState.enabled) {
+                setProEnabled(false)
+            }
+        }
+        overlayView.showDocumentGuide = targetMode == CameraMode.SCAN
+        if (::docHintPill.isInitialized) {
+            docHintPill.visibility = if (targetMode == CameraMode.SCAN) View.VISIBLE else View.GONE
+        }
+        if (::intervalBar.isInitialized) {
+            intervalBar.visibility = if (targetMode == CameraMode.INTERVAL) View.VISIBLE else View.GONE
+        }
+        syncHorizonSensor()
+        applyLiveLookPreview()
+        if (wasVideo != enteringVideo) {
+            recordBoundSettings()
+            cameraEngine.start(
+                photoMode = prefs.photoMode,
+                videoResolution = prefs.videoResolution,
+                flashMode = prefs.flashMode,
+                videoMode = enteringVideo,
+                aspectRatio = prefs.aspectRatio,
+                videoStabilization = prefs.videoStabilization,
+                videoFps60 = prefs.videoFps60
+            ) {
+                refreshTopBarLabels()
+            }
+        }
+        refreshModeTabs()
+        refreshTopBarLabels()
+    }
+
+    private fun syncHorizonSensor() {
+        if (!::horizonController.isInitialized) return
+        if (isActivityResumed && (prefs.horizonLevel || currentMode == CameraMode.SCAN)) {
+            horizonController.start()
+        } else {
+            horizonController.stop()
+        }
+    }
+
+    private fun applyLiveLookPreview() {
+        if (!::previewView.isInitialized) return
+        val effectiveLook = if (currentMode == CameraMode.PHOTO) prefs.photoLook else PhotoLook.NATURAL
+        if (effectiveLook == PhotoLook.NATURAL) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                previewView.setRenderEffect(null)
+            } else {
+                previewView.setLayerType(View.LAYER_TYPE_NONE, null)
+            }
+            return
+        }
+        val filter = ColorMatrixColorFilter(PhotoLook.toColorMatrix(effectiveLook))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            previewView.setRenderEffect(RenderEffect.createColorFilterEffect(filter))
+        } else {
+            val paint = Paint().apply { colorFilter = filter }
+            previewView.setLayerType(View.LAYER_TYPE_HARDWARE, paint)
+        }
+    }
+
+    private fun toggleQuickDrawer(open: Boolean) {
+        if (!::quickDrawerContainer.isInitialized) return
+        isQuickDrawerOpen = open
+        if (open) {
+            renderQuickDrawer()
+            quickDrawerContainer.visibility = View.VISIBLE
+            quickDrawerContainer.alpha = 0f
+            quickDrawerContainer.translationY = -SahlUi.dpF(this, 10f)
+            quickDrawerContainer.animate().alpha(1f).translationY(0f).setDuration(150L).start()
+        } else {
+            quickDrawerContainer.visibility = View.GONE
+        }
+        refreshTopBarLabels()
+    }
+
+    private fun renderQuickDrawer() {
+        if (!::quickDrawerContainer.isInitialized) return
+        quickDrawerContainer.removeAllViews()
+        val state = QuickControlsDrawer.State(
+            mode = currentMode,
+            aspectRatio = prefs.aspectRatio,
+            timerSeconds = prefs.timerSeconds,
+            gridMode = prefs.gridMode,
+            horizonLevel = prefs.horizonLevel,
+            stripMetadata = prefs.stripMetadata,
+            photoLook = prefs.photoLook,
+            proEnabled = proState.enabled,
+            supportsPro = proCaps.hasAnyManual,
+            videoStabilization = prefs.videoStabilization,
+            supportsStab = ::cameraEngine.isInitialized && cameraEngine.supportsVideoStabilization,
+            videoFps60 = prefs.videoFps60,
+            supportsFps60 = ::cameraEngine.isInitialized && cameraEngine.supportsVideo60Fps,
+            muteVideoAudio = prefs.muteVideoAudio
+        )
+        val callbacks = object : QuickControlsDrawer.Callbacks {
+            override fun onCycleAspect() {
+                if (!isVideoMode && !isRecording) {
+                    prefs.aspectRatio = PhotoAspectRatio.fromId((prefs.aspectRatio.id + 1) % PhotoAspectRatio.entries.size)
+                    refreshModeTabs()
+                    refreshTopBarLabels()
+                    rebindCamera()
+                }
+            }
+            override fun onCycleTimer() {
+                if (!isVideoMode) {
+                    prefs.timerSeconds = when (prefs.timerSeconds) {
+                        0 -> 3
+                        3 -> 5
+                        5 -> 10
+                        else -> 0
+                    }
+                    refreshTopBarLabels()
+                }
+            }
+            override fun onCycleGrid() {
+                prefs.gridMode = GridMode.fromId((prefs.gridMode.id + 1) % GridMode.entries.size)
+                overlayView.gridMode = prefs.gridMode
+            }
+            override fun onToggleHorizon() {
+                prefs.horizonLevel = !prefs.horizonLevel
+                overlayView.showHorizonLevel = prefs.horizonLevel
+                syncHorizonSensor()
+            }
+            override fun onToggleCleanExif() {
+                prefs.stripMetadata = !prefs.stripMetadata
+                refreshTopBarLabels()
+                Toast.makeText(
+                    this@MainActivity,
+                    if (prefs.stripMetadata) getString(R.string.clean_exif_on) else getString(R.string.setting_strip_metadata),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            override fun onToggleLooksBar() {
+                toggleQuickDrawer(false)
+                toggleLooksBar(!isLooksBarOpen)
+            }
+            override fun onTogglePro() {
+                if (!isVideoMode && proCaps.hasAnyManual) {
+                    toggleQuickDrawer(false)
+                    setProEnabled(!proState.enabled)
+                }
+            }
+            override fun onOpenQrHistory() {
+                toggleQuickDrawer(false)
+                showQrHistoryDialog()
+            }
+            override fun onToggleStab() {
+                if (isVideoMode && !isRecording) {
+                    prefs.videoStabilization = !prefs.videoStabilization
+                    refreshTopBarLabels()
+                    rebindCamera()
+                }
+            }
+            override fun onToggleFps() {
+                if (isVideoMode && !isRecording) {
+                    prefs.videoFps60 = !prefs.videoFps60
+                    refreshTopBarLabels()
+                    rebindCamera()
+                }
+            }
+            override fun onToggleMute() {
+                prefs.muteVideoAudio = !prefs.muteVideoAudio
+                refreshTopBarLabels()
+            }
+        }
+        quickDrawerContainer.addView(
+            QuickControlsDrawer.buildDrawerContent(this, state, callbacks) {
+                if (isQuickDrawerOpen) renderQuickDrawer()
+            }
+        )
+    }
+
+    private fun setProEnabled(enabled: Boolean) {
+        proState = proState.copy(enabled = enabled)
+        proPanel.visibility = if (enabled) View.VISIBLE else View.GONE
+        if (enabled && isLooksBarOpen) toggleLooksBar(false)
+        cameraEngine.applyProState(proState)
+        cameraEngine.setHistogramEnabled(enabled && proState.showHistogram)
+        cameraEngine.setPeakingEnabled(enabled && proState.showPeaking)
+        cameraEngine.setZebrasEnabled(enabled && proState.showZebras)
+        cameraEngine.setTelemetryEnabled(enabled)
+        histogramView.visibility = if (enabled && proState.showHistogram) View.VISIBLE else View.GONE
+        if (!enabled) {
+            telemetryPill.visibility = View.GONE
+            overlayView.clearVisionOverlay()
+        }
+        rebuildProControls()
+        refreshTopBarLabels()
+    }
+
+    private fun toggleLooksBar(open: Boolean) {
+        if (!::looksBarScroll.isInitialized) return
+        isLooksBarOpen = open && currentMode == CameraMode.PHOTO
+        looksBarScroll.visibility = if (isLooksBarOpen) View.VISIBLE else View.GONE
+        if (isLooksBarOpen && proState.enabled) setProEnabled(false)
+        rebuildLooksBar()
+        refreshTopBarLabels()
+    }
+
+    private fun rebuildLooksBar() {
+        if (!::looksBarRow.isInitialized) return
+        looksBarRow.removeAllViews()
+        val dp = resources.displayMetrics.density
+        val hudEmerald = SahlUi.color(this, R.color.sahl_hud_emerald)
+        val hudChipIdle = SahlUi.color(this, R.color.sahl_hud_chip_idle)
+        val gold = SahlUi.color(this, R.color.sahl_gold)
+        val border = SahlUi.color(this, R.color.sahl_hud_border)
+        val isAr = SahlUi.isArabic(this)
+
+        for (look in PhotoLook.entries) {
+            val active = prefs.photoLook == look
+            val chip = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding((9 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+                background = SahlUi.rippleDrawable(
+                    c = this@MainActivity,
+                    fillColor = if (active) hudEmerald else hudChipIdle,
+                    radiusDp = 14f,
+                    strokeColor = if (active) gold else border,
+                    strokeWidthDp = if (active) 1.25f else 0.75f
+                )
+                layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = (5 * dp).toInt() }
+                addView(View(this@MainActivity).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(look.swatchColor)
+                        setStroke((1 * dp).toInt().coerceAtLeast(1), Color.WHITE)
+                    }
+                    layoutParams = LinearLayout.LayoutParams((10 * dp).toInt(), (10 * dp).toInt()).apply {
+                        marginEnd = (5 * dp).toInt()
+                    }
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = look.label(isAr)
+                    textSize = 11.5f
+                    setTextColor(if (active) gold else Color.WHITE)
+                    SahlUi.applyFont(this, bold = true)
+                })
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    prefs.photoLook = look
+                    applyLiveLookPreview()
+                    rebuildLooksBar()
+                    refreshTopBarLabels()
+                }
+            }
+            looksBarRow.addView(chip)
+        }
+    }
+
+    private fun refreshIntervalBar() {
+        if (!::btnIntervalSec.isInitialized || !::btnIntervalCount.isInitialized) return
+        btnIntervalSec.text = getString(R.string.interval_every, prefs.intervalSeconds)
+        btnIntervalCount.text = if (prefs.intervalCount <= 0) {
+            getString(R.string.interval_shots_inf)
+        } else {
+            getString(R.string.interval_shots_n, prefs.intervalCount)
+        }
+    }
+
+    private fun updateExposureLabel(evIndex: Int) {
+        if (!::exposureValueText.isInitialized) return
+        val step = if (::cameraEngine.isInitialized) cameraEngine.getExposureStepEv() else 0.33f
+        val ev = evIndex * step
+        exposureValueText.text = when {
+            ev > 0.05f -> String.format(java.util.Locale.US, "+%.1f", ev)
+            ev < -0.05f -> String.format(java.util.Locale.US, "%.1f", ev)
+            else -> "0.0"
+        }
+    }
+
+    private fun updateLowLightNudge(meanLuma: Float) {
+        if (!::lowLightPill.isInitialized || isFinishing || isDestroyed) return
+        val eligible = currentMode == CameraMode.PHOTO &&
+            prefs.photoMode != PhotoQualityMode.NIGHT &&
+            cameraEngine.isNightSupported &&
+            !lowLightDismissed &&
+            !isQuickDrawerOpen &&
+            !proState.enabled
+        if (!eligible) {
+            lowLightFrameStreak = 0
+            if (lowLightPill.visibility == View.VISIBLE) lowLightPill.visibility = View.GONE
+            return
+        }
+        if (meanLuma < 48f) {
+            lowLightFrameStreak++
+            if (lowLightFrameStreak >= 4 && lowLightPill.visibility != View.VISIBLE) {
+                lowLightPill.visibility = View.VISIBLE
+            }
+        } else if (meanLuma > 68f) {
+            lowLightFrameStreak = 0
+            if (lowLightPill.visibility == View.VISIBLE) lowLightPill.visibility = View.GONE
+        }
+    }
+
+    private fun formatFreeStorageText(): String {
+        return try {
+            val stat = StatFs(Environment.getExternalStorageDirectory().path)
+            val gb = stat.availableBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
+            getString(R.string.storage_free_gb, gb)
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     private fun cyclePhotoMode() {
@@ -1356,33 +1914,31 @@ class MainActivity : ComponentActivity() {
         btnTorch.container.visibility = if (isBack) View.VISIBLE else View.GONE
         styleHudPill(btnTorch, active = torchOn)
 
-        btnAspect.container.visibility = if (isVideoMode) View.GONE else View.VISIBLE
-        btnAspect.label?.text = prefs.aspectRatio.label
-        styleHudPill(btnAspect, active = false)
-
         btnQuality.container.visibility = if (isVideoMode) View.GONE else View.VISIBLE
-        btnQuality.label?.text = when (prefs.photoMode) {
-            PhotoQualityMode.FAST -> getString(R.string.mode_fast)
-            PhotoQualityMode.QUALITY -> getString(R.string.mode_quality)
-            PhotoQualityMode.HDR -> getString(R.string.mode_hdr)
-            PhotoQualityMode.NIGHT -> getString(R.string.mode_night)
+        if (currentMode == CameraMode.SCAN) {
+            btnQuality.label?.text = prefs.documentFinish.label(SahlUi.isArabic(this))
+            styleHudPill(btnQuality, active = prefs.documentFinish != DocumentFinish.ORIGINAL)
+        } else {
+            btnQuality.label?.text = when (prefs.photoMode) {
+                PhotoQualityMode.FAST -> getString(R.string.mode_fast)
+                PhotoQualityMode.QUALITY -> getString(R.string.mode_quality)
+                PhotoQualityMode.HDR -> getString(R.string.mode_hdr)
+                PhotoQualityMode.NIGHT -> getString(R.string.mode_night)
+            }
+            styleHudPill(btnQuality, active = prefs.photoMode == PhotoQualityMode.HDR || prefs.photoMode == PhotoQualityMode.NIGHT)
         }
-        styleHudPill(btnQuality, active = prefs.photoMode == PhotoQualityMode.HDR || prefs.photoMode == PhotoQualityMode.NIGHT)
 
-        btnTimer.container.visibility = if (isVideoMode) View.GONE else View.VISIBLE
-        val timerLabel = when (prefs.timerSeconds) {
-            3 -> getString(R.string.timer_3s)
-            10 -> getString(R.string.timer_10s)
-            else -> getString(R.string.timer_off)
+        btnLooks.container.visibility = if (currentMode == CameraMode.PHOTO) View.VISIBLE else View.GONE
+        btnLooks.label?.text = prefs.photoLook.label(SahlUi.isArabic(this))
+        styleHudPill(btnLooks, active = isLooksBarOpen || prefs.photoLook != PhotoLook.NATURAL)
+
+        btnVideoRes.container.visibility = if (isVideoMode) View.VISIBLE else View.GONE
+        btnVideoRes.label?.text = when (prefs.videoResolution) {
+            VideoResolution.HD_720P -> "720p"
+            VideoResolution.FHD_1080P -> "1080p"
+            VideoResolution.UHD_4K -> "4K"
         }
-        btnTimer.label?.text = timerLabel
-        btnTimer.container.contentDescription = timerLabel
-        styleHudPill(btnTimer, active = prefs.timerSeconds > 0)
-
-        btnPro.container.visibility = if (!isVideoMode && proCaps.hasAnyManual) View.VISIBLE else View.GONE
-        styleHudPill(btnPro, active = proState.enabled)
-
-        styleHudPill(btnCleanExif, active = prefs.stripMetadata)
+        styleHudPill(btnVideoRes, active = prefs.videoResolution == VideoResolution.UHD_4K)
 
         btnStab.container.visibility = if (isVideoMode && ::cameraEngine.isInitialized && cameraEngine.supportsVideoStabilization) View.VISIBLE else View.GONE
         styleHudPill(btnStab, active = prefs.videoStabilization)
@@ -1391,8 +1947,12 @@ class MainActivity : ComponentActivity() {
         btnFps.label?.text = if (prefs.videoFps60) "60" else "30"
         styleHudPill(btnFps, active = prefs.videoFps60)
 
-        btnQrHistory.container.visibility = if (isVideoMode) View.GONE else View.VISIBLE
-        styleHudPill(btnQrHistory, active = false)
+        val anyQuickActive = isQuickDrawerOpen ||
+            prefs.stripMetadata ||
+            prefs.timerSeconds > 0 ||
+            proState.enabled ||
+            (isVideoMode && prefs.muteVideoAudio)
+        styleHudPill(btnQuickDrawer, active = anyQuickActive)
         styleHudPill(btnSettings, active = false)
     }
 
@@ -1568,13 +2128,30 @@ class MainActivity : ComponentActivity() {
         val strokePx = SahlUi.dp(this, 1.25f).coerceAtLeast(1)
         val radiusPx = SahlUi.dpF(this, 20f)
 
-        tabPhoto.setTextColor(if (!isVideoMode) gold else Color.argb(165, 255, 255, 255))
-        tabVideo.setTextColor(if (isVideoMode) gold else Color.argb(165, 255, 255, 255))
-        tabPhoto.background = if (!isVideoMode) SahlUi.roundedDrawable(emerald, radiusPx, gold, strokePx) else null
-        tabVideo.background = if (isVideoMode) SahlUi.roundedDrawable(emerald, radiusPx, gold, strokePx) else null
+        val tabs = listOf(
+            tabScan to CameraMode.SCAN,
+            tabPhoto to CameraMode.PHOTO,
+            tabVideo to CameraMode.VIDEO,
+            tabInterval to CameraMode.INTERVAL
+        )
+        for ((tv, mode) in tabs) {
+            val active = currentMode == mode
+            tv.setTextColor(if (active) gold else Color.argb(165, 255, 255, 255))
+            tv.background = if (active) SahlUi.roundedDrawable(emerald, radiusPx, gold, strokePx) else null
+        }
 
         val danger = SahlUi.color(this, R.color.sahl_danger)
-        (shutterInner.background as? GradientDrawable)?.setColor(if (isVideoMode) danger else Color.WHITE)
+        val shutterColor = when (currentMode) {
+            CameraMode.VIDEO -> danger
+            CameraMode.SCAN -> gold
+            CameraMode.INTERVAL -> if (intervalRunning) danger else emerald
+            CameraMode.PHOTO -> Color.WHITE
+        }
+        (shutterInner.background as? GradientDrawable)?.apply {
+            shape = if (isRecording || intervalRunning) GradientDrawable.RECTANGLE else GradientDrawable.OVAL
+            if (isRecording || intervalRunning) cornerRadius = 14f
+            setColor(shutterColor)
+        }
 
         previewView.scaleType = if (isVideoMode || prefs.aspectRatio != PhotoAspectRatio.RATIO_4_3) {
             PreviewView.ScaleType.FILL_CENTER
@@ -1636,95 +2213,36 @@ class MainActivity : ComponentActivity() {
                 view.layoutParams = lp
             }
         }
+        if (::quickDrawerContainer.isInitialized) updateTopMargin(quickDrawerContainer, topH + SahlUi.dp(this, 4f))
         if (::qrBanner.isInitialized) updateTopMargin(qrBanner, topOverlayMargin)
         if (::aeAfLockPill.isInitialized) updateTopMargin(aeAfLockPill, topOverlayMargin)
         if (::focusHintPill.isInitialized) updateTopMargin(focusHintPill, topOverlayMargin)
+        if (::lowLightPill.isInitialized) updateTopMargin(lowLightPill, topOverlayMargin)
+        if (::telemetryPill.isInitialized) updateTopMargin(telemetryPill, topOverlayMargin)
+        if (::docHintPill.isInitialized) updateTopMargin(docHintPill, topOverlayMargin)
         if (::histogramView.isInitialized) updateTopMargin(histogramView, topOverlayMargin)
 
         val badgeTop = maxOf(lastTopSafeInset + SahlUi.dp(this, 56f), topH + SahlUi.dp(this, 8f))
         if (::recordingBadgeContainer.isInitialized) updateTopMargin(recordingBadgeContainer, badgeTop)
         if (::burstBadge.isInitialized) updateTopMargin(burstBadge, badgeTop)
-    }
-
-    private fun buildZoomPresets(minZ: Float, maxZ: Float): List<ZoomPreset> {
-        val list = mutableListOf<ZoomPreset>()
-        if (minZ < 0.85f) list.add(ZoomPreset("0.6×", minZ))
-        list.add(ZoomPreset("1×", 1f.coerceIn(minZ, maxZ)))
-        if (maxZ >= 2f) list.add(ZoomPreset("2×", 2f))
-        if (maxZ >= 3f) list.add(ZoomPreset("3×", 3f))
-        if (maxZ >= 5f) list.add(ZoomPreset("5×", 5f))
-        return list
-    }
-
-    private fun rebuildZoomPills(minZ: Float, maxZ: Float, currentZoom: Float) {
-        if (!::zoomBar.isInitialized) return
-        val nextPresets = buildZoomPresets(minZ, maxZ)
-        if (nextPresets != zoomPresets) {
-            zoomPresets = nextPresets
-            zoomBar.removeAllViews()
-            zoomPillViews.clear()
-            val dp = resources.displayMetrics.density
-            for (preset in zoomPresets) {
-                val pill = TextView(this).apply {
-                    text = preset.label
-                    textSize = 12f
-                    SahlUi.applyFont(this, bold = true)
-                    setTextColor(Color.WHITE)
-                    gravity = Gravity.CENTER
-                    setPadding((11 * dp).toInt(), (5 * dp).toInt(), (11 * dp).toInt(), (5 * dp).toInt())
-                    layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
-                        marginStart = (4 * dp).toInt()
-                        marginEnd = (4 * dp).toInt()
-                    }
-                    setOnClickListener {
-                        val z = preset.ratio.coerceIn(minZoom, maxZoom)
-                        cameraEngine.setZoomRatio(z)
-                        updateZoomPills(z)
-                    }
-                }
-                zoomPillViews.add(pill)
-                zoomBar.addView(pill)
-            }
-        }
-        updateZoomPills(currentZoom)
-    }
-
-    private fun updateZoomPills(currentZoom: Float) {
-        if (zoomPresets.isEmpty() || zoomPillViews.size != zoomPresets.size) return
-        val activeBg = SahlUi.color(this, R.color.sahl_hud_emerald)
-        val idleBg = SahlUi.color(this, R.color.sahl_hud_scrim)
-        val gold = SahlUi.color(this, R.color.sahl_gold)
-        val border = SahlUi.color(this, R.color.sahl_hud_border)
-        val radiusPx = SahlUi.dpF(this, 16f)
-        val activeStroke = SahlUi.dp(this, 1.25f).coerceAtLeast(1)
-        val idleStroke = SahlUi.dp(this, 0.75f).coerceAtLeast(1)
-
-        val safeZoom = currentZoom.coerceAtLeast(0.01f)
-        val activeIdx = zoomPresets.indices.minByOrNull { idx ->
-            abs(ln(safeZoom.toDouble()) - ln(zoomPresets[idx].ratio.coerceAtLeast(0.01f).toDouble()))
-        } ?: 0
-        for (i in zoomPillViews.indices) {
-            val active = i == activeIdx
-            zoomPillViews[i].background = SahlUi.roundedDrawable(
-                fillColor = if (active) activeBg else idleBg,
-                radiusPx = radiusPx,
-                strokeColor = if (active) gold else border,
-                strokeWidthPx = if (active) activeStroke else idleStroke
-            )
-            zoomPillViews[i].setTextColor(if (active) gold else Color.WHITE)
-        }
+        if (::intervalBadge.isInitialized) updateTopMargin(intervalBadge, badgeTop)
     }
 
     private fun updateRecordingUi(durationSec: Long, audioAmplitude: Double = 0.0) {
         val danger = SahlUi.color(this, R.color.sahl_danger)
         if (isRecording) {
+            toggleQuickDrawer(false)
             restoreScreenFlash()
             updateKeepScreenOn(true)
             recordingBadgeContainer.visibility = View.VISIBLE
             val mins = durationSec / 60
             val secs = durationSec % 60
             recordingBadge.text = String.format("%02d:%02d", mins, secs)
-            micMeterView.setAmplitude(if (isPaused) 0.0 else audioAmplitude)
+            if (durationSec == 0L || durationSec % 10L == 0L) {
+                storageBadge.text = formatFreeStorageText()
+            }
+            micMeterView.visibility = if (prefs.muteVideoAudio) View.GONE else View.VISIBLE
+            micMeterView.setAmplitude(if (isPaused || prefs.muteVideoAudio) 0.0 else audioAmplitude)
             btnFlip.visibility = View.GONE
             btnPauseResume.visibility = View.VISIBLE
             btnPauseResumeIcon.setImageResource(if (isPaused) R.drawable.ic_play else R.drawable.ic_pause)
@@ -1750,10 +2268,141 @@ class MainActivity : ComponentActivity() {
             btnVideoSnapshot.visibility = View.GONE
             topScroll.visibility = View.VISIBLE
             topBar.visibility = View.VISIBLE
-            (shutterInner.background as? GradientDrawable)?.apply {
-                shape = GradientDrawable.OVAL
-                setColor(if (isVideoMode) danger else Color.WHITE)
+            refreshModeTabs()
+        }
+    }
+
+    private fun animateShutterPress() {
+        shutterInner.animate().cancel()
+        shutterInner.animate()
+            .scaleX(0.86f)
+            .scaleY(0.86f)
+            .setDuration(75L)
+            .withEndAction {
+                shutterInner.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
             }
+            .start()
+    }
+
+    private fun animateThumbnailPop() {
+        if (!::btnThumbnail.isInitialized) return
+        btnThumbnail.scaleX = 0.78f
+        btnThumbnail.scaleY = 0.78f
+        btnThumbnail.animate().scaleX(1f).scaleY(1f).setDuration(170L).start()
+    }
+
+    private fun startIntervalCapture() {
+        if (intervalRunning) return
+        toggleQuickDrawer(false)
+        intervalRunning = true
+        intervalShotsTaken = 0
+        intervalSecondsLeft = 0
+        intervalBadge.visibility = View.VISIBLE
+        topScroll.visibility = View.INVISIBLE
+        refreshModeTabs()
+        updateIntervalBadge()
+
+        val ticker = object : Runnable {
+            override fun run() {
+                if (!intervalRunning || !isActivityResumed || isFinishing || isDestroyed) return
+                val target = prefs.intervalCount
+                if (target > 0 && intervalShotsTaken >= target) {
+                    stopIntervalCapture(showToast = true)
+                    return
+                }
+                if (intervalSecondsLeft <= 0) {
+                    if (!photoCaptureInFlight && !cameraEngine.isCaptureInFlight()) {
+                        intervalShotsTaken++
+                        intervalSecondsLeft = prefs.intervalSeconds.coerceAtLeast(1)
+                        updateIntervalBadge()
+                        executePhotoCapture()
+                        if (target > 0 && intervalShotsTaken >= target) {
+                            mainHandler.postDelayed({ stopIntervalCapture(showToast = true) }, 700L)
+                            return
+                        }
+                    }
+                } else {
+                    intervalSecondsLeft--
+                    updateIntervalBadge()
+                }
+                mainHandler.postDelayed(this, 1000L)
+            }
+        }
+        intervalTickRunnable = ticker
+        mainHandler.post(ticker)
+    }
+
+    private fun stopIntervalCapture(showToast: Boolean) {
+        val wasRunning = intervalRunning
+        intervalRunning = false
+        intervalTickRunnable?.let { mainHandler.removeCallbacks(it) }
+        intervalTickRunnable = null
+        if (::intervalBadge.isInitialized) intervalBadge.visibility = View.GONE
+        if (::topScroll.isInitialized) topScroll.visibility = View.VISIBLE
+        if (wasRunning) {
+            refreshModeTabs()
+            if (showToast && intervalShotsTaken > 0 && !isFinishing && !isDestroyed) {
+                Toast.makeText(this, getString(R.string.interval_done, intervalShotsTaken), Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun updateIntervalBadge() {
+        if (!::intervalBadge.isInitialized) return
+        val totalLabel = if (prefs.intervalCount <= 0) "∞" else prefs.intervalCount.toString()
+        intervalBadge.text = getString(R.string.interval_progress, intervalShotsTaken, totalLabel, intervalSecondsLeft)
+    }
+
+    private fun executeDocumentScanCapture() {
+        if (photoCaptureInFlight || cameraEngine.isCaptureInFlight() || !isActivityResumed || isFinishing || isDestroyed) return
+        val generation = ++photoCaptureGeneration
+        photoCaptureInFlight = true
+        photoFeedbackPlayed = false
+        btnShutter.isEnabled = false
+        shutterInner.alpha = 0.72f
+        val started = cameraEngine.captureBytesForScan(
+            mirrorFront = prefs.mirrorFront,
+            onCaptureStarted = { photoExposureStarted(generation) },
+            onCaptured = { bytes, rot, mirror ->
+                finishPhotoCapture(generation)
+                submitBackground {
+                    val bmp = DocumentScanner.decodeForScan(bytes, rot, mirror)
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) {
+                            bmp?.recycle()
+                            return@runOnUiThread
+                        }
+                        if (bmp == null) {
+                            Toast.makeText(this, getString(R.string.capture_failed), Toast.LENGTH_SHORT).show()
+                            return@runOnUiThread
+                        }
+                        DocumentReviewSheet.show(
+                            activity = this,
+                            rawBitmap = bmp,
+                            initialFinish = prefs.documentFinish,
+                            saveFolder = prefs.saveFolder,
+                            stripMetadata = prefs.stripMetadata,
+                            executor = backgroundExecutor,
+                            onFinishChanged = { finish ->
+                                prefs.documentFinish = finish
+                                refreshTopBarLabels()
+                            },
+                            onPhotoSaved = { uri ->
+                                updateThumbnailFromUri(uri, false)
+                            }
+                        )
+                    }
+                }
+            },
+            onFailed = { msg ->
+                finishPhotoCapture(generation)
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this, "${getString(R.string.capture_failed)}: $msg", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+        if (!started) {
+            finishPhotoCapture(generation)
         }
     }
 
@@ -1763,6 +2412,9 @@ class MainActivity : ComponentActivity() {
             requestNeededPermissions()
             return
         }
+        toggleQuickDrawer(false)
+        animateShutterPress()
+
         if (isVideoMode) {
             if (!isRecording) {
                 restoreScreenFlash()
@@ -1775,7 +2427,7 @@ class MainActivity : ComponentActivity() {
             val videoOutUri = if (isExternalVideoIntent) externalOutputUri else null
             cameraEngine.startOrStopRecording(
                 folder = prefs.saveFolder,
-                withAudio = hasAudioPermission(),
+                withAudio = hasAudioPermission() && !prefs.muteVideoAudio,
                 externalOutputUri = videoOutUri,
                 onVideoSaved = { uri ->
                     if (isExternalVideoIntent) {
@@ -1792,13 +2444,32 @@ class MainActivity : ComponentActivity() {
             return
         }
 
+        if (currentMode == CameraMode.INTERVAL) {
+            if (intervalRunning) {
+                stopIntervalCapture(showToast = true)
+            } else {
+                startIntervalCapture()
+            }
+            return
+        }
+
+        if (currentMode == CameraMode.SCAN) {
+            executeDocumentScanCapture()
+            return
+        }
+
         if (photoCaptureInFlight || cameraEngine.isCaptureInFlight() || countDownTimer != null || burstActive.get()) return
         val delaySec = prefs.timerSeconds
         if (delaySec > 0 && countDownTimer == null) {
             timerCountdownText.visibility = View.VISIBLE
             countDownTimer = object : CountDownTimer(delaySec * 1000L, 1000L) {
                 override fun onTick(millisUntilFinished: Long) {
-                    timerCountdownText.text = ((millisUntilFinished / 1000L) + 1L).toString()
+                    val sec = ((millisUntilFinished / 1000L) + 1L)
+                    timerCountdownText.text = sec.toString()
+                    timerCountdownText.scaleX = 1.25f
+                    timerCountdownText.scaleY = 1.25f
+                    timerCountdownText.animate().scaleX(1f).scaleY(1f).setDuration(220L).start()
+                    timerCountdownText.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 }
 
                 override fun onFinish() {
@@ -1928,6 +2599,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val shouldEnhanceHd = prefs.photoMode == PhotoQualityMode.QUALITY
+        val activeLook = if (currentMode == CameraMode.PHOTO) prefs.photoLook else PhotoLook.NATURAL
         val loc = if (prefs.saveLocation && !prefs.stripMetadata) getLastKnownLocation() else null
         if (!isExternalImageIntent) {
             pendingPhotoSaves++
@@ -1945,7 +2617,7 @@ class MainActivity : ComponentActivity() {
                 recordSessionItem(uri, isVideo = false)
                 lastMediaUri = uri
                 lastMediaIsVideo = false
-                if (!shouldEnhanceHd && prefs.aspectRatio != PhotoAspectRatio.RATIO_1_1) {
+                if (!shouldEnhanceHd && prefs.aspectRatio != PhotoAspectRatio.RATIO_1_1 && activeLook == PhotoLook.NATURAL) {
                     updateThumbnailFromUri(uri, false)
                 } else if (proState.enabled && proState.captureRaw) {
                     updateThumbnailFromUri(uri, false)
@@ -1991,11 +2663,13 @@ class MainActivity : ComponentActivity() {
             enhanceHd = shouldEnhanceHd,
             stripMetadata = prefs.stripMetadata,
             cropToSquare = prefs.aspectRatio == PhotoAspectRatio.RATIO_1_1,
+            photoLook = activeLook,
             onCaptureStarted = { photoExposureStarted(generation) },
             onCaptureComplete = { if (!isExternalImageIntent) finishPhotoCapture(generation) },
             onQuickThumbnail = { bmp ->
                 if (generation == photoCaptureGeneration && !isDestroyed && !isFinishing) {
                     btnThumbnail.setImageBitmap(bmp)
+                    animateThumbnailPop()
                 }
             },
             onSaved = onSaved,
@@ -2043,6 +2717,7 @@ class MainActivity : ComponentActivity() {
             }
             if (bmp != null) {
                 btnThumbnail.setImageBitmap(bmp)
+                animateThumbnailPop()
             } else {
                 refreshThumbnail()
             }
@@ -2136,8 +2811,22 @@ class MainActivity : ComponentActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-            onShutterPressed()
-            return true
+            return when (prefs.volumeKeyAction) {
+                VolumeKeyAction.SHUTTER -> {
+                    onShutterPressed()
+                    true
+                }
+                VolumeKeyAction.ZOOM -> {
+                    if (::cameraEngine.isInitialized) {
+                        val factor = if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) 1.15f else (1f / 1.15f)
+                        val next = (cameraEngine.getCurrentZoom() * factor).coerceIn(minZoom, maxZoom)
+                        cameraEngine.setZoomRatio(next)
+                        if (::zoomRuler.isInitialized) zoomRuler.updateCurrentZoom(next)
+                    }
+                    true
+                }
+                VolumeKeyAction.OFF -> super.onKeyDown(keyCode, event)
+            }
         }
         return super.onKeyDown(keyCode, event)
     }
@@ -2309,6 +2998,20 @@ class MainActivity : ComponentActivity() {
             histogramView.visibility = if (proState.enabled && next) View.VISIBLE else View.GONE
             rebuildProControls()
         })
+        proControlRow.addView(proChip(getString(R.string.pro_peak), proState.showPeaking) {
+            val next = !proState.showPeaking
+            proState = proState.copy(showPeaking = next)
+            cameraEngine.setPeakingEnabled(proState.enabled && next)
+            if (!next && !proState.showZebras) overlayView.clearVisionOverlay()
+            rebuildProControls()
+        })
+        proControlRow.addView(proChip(getString(R.string.pro_zebra), proState.showZebras) {
+            val next = !proState.showZebras
+            proState = proState.copy(showZebras = next)
+            cameraEngine.setZebrasEnabled(proState.enabled && next)
+            if (!next && !proState.showPeaking) overlayView.clearVisionOverlay()
+            rebuildProControls()
+        })
         if (proCaps.supportsRaw) {
             proControlRow.addView(proChip(getString(R.string.pro_raw), proState.captureRaw) {
                 proState = proState.copy(captureRaw = !proState.captureRaw)
@@ -2316,7 +3019,12 @@ class MainActivity : ComponentActivity() {
             })
         }
         proControlRow.addView(proChip(getString(R.string.pro_auto), false) {
-            proState = ProState(enabled = true, showHistogram = proState.showHistogram)
+            proState = ProState(
+                enabled = true,
+                showHistogram = proState.showHistogram,
+                showPeaking = proState.showPeaking,
+                showZebras = proState.showZebras
+            )
             proSliderRow.visibility = View.GONE
             cameraEngine.applyProState(proState)
             rebuildProControls()
@@ -2358,13 +3066,14 @@ class MainActivity : ComponentActivity() {
                 val minNs = range.lower.coerceAtLeast(100_000L)
                 val maxNs = range.upper.coerceAtMost(2_000_000_000L)
                 proSlider.max = 100
-                proSlider.progress = 50
+                proSlider.progress = proState.shutterNs?.let {
+                    ProMath.shutterNsToSliderProgress(it, minNs, maxNs, 100)
+                } ?: 50
                 proSliderLabel.text = proState.shutterNs?.let { ProMath.formatShutterNs(it) } ?: "Auto"
                 proSlider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                     override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                         if (!fromUser) return
-                        val ratio = p / 100.0
-                        val ns = (minNs * Math.pow((maxNs.toDouble() / minNs.toDouble()), ratio)).toLong()
+                        val ns = ProMath.sliderProgressToShutterNs(p, minNs, maxNs, 100)
                         proState = proState.copy(shutterNs = ns)
                         proSliderLabel.text = ProMath.formatShutterNs(ns)
                         cameraEngine.applyProState(proState)
